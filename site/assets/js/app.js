@@ -7,6 +7,7 @@ import {
   comparePluginEngagement,
   compareRecentlyUpdated,
   comparePluginInstallRate,
+  compatCheckerUrl,
   copyText,
   displayTaxonomyTag,
   engagementRanks,
@@ -21,9 +22,12 @@ import {
   listingAgeLabel,
   listingTime,
   loadCatalog,
+  matchesOmarchyCompat,
   matchesVerificationStatus,
   paginationState,
   pluginHeartButton,
+  pluginOmarchyCompatState,
+  pluginShareIntentUrl,
   pluginVersionLabel,
   pluginVerificationState,
   readCatalogView,
@@ -41,15 +45,16 @@ import {
   versionUpdateTime,
   storeCatalogView,
   updateEngagementSummary,
-  updatePluginHeart
-} from "./shared.js?v=20261105-05";
+  updatePluginHeart,
+  xMarkIcon
+} from "./shared.js?v=20261202-02";
 import {
   engagementApiBaseUrl,
   hasPluginHeart,
   loadEngagementStats,
   recordPluginCopy,
   recordPluginHeart,
-} from "./engagement.js?v=20261105-05";
+} from "./engagement.js?v=20261202-02";
 import {
   appendSearchState,
   committedTermsFromDraft,
@@ -78,15 +83,22 @@ import {
   searchTermInputValue,
   searchTermKey,
   selectSearchCompletions,
-} from "./search.js?v=20261105-05";
+} from "./search.js?v=20261202-02";
 import {
   catalogCategoryTotals,
   matchesBarTaxonomy,
   matchesKidsTaxonomy,
   matchesVpnTaxonomy,
-} from "./taxonomy.js?v=20261105-05";
+} from "./taxonomy.js?v=20261202-02";
+import {
+  buildIntentIndex,
+  isNaturalLanguageQuery,
+  rankPluginsByIntent,
+} from "./intent-search.js?v=20261202-02";
 
-const pluginsPerPage = 9;
+const pluginsPerPage = 100;
+const loadingSkeletonCount = 9;
+const showAllBatchSize = 100;
 const splitViewRows = 3;
 const hiddenCardTags = new Set([
   "bar",
@@ -134,7 +146,7 @@ function cardTaxonomyLabels(plugin) {
 
 const engagementSorts = new Set(["views", "copies", "hearts", "rank", "installRate"]);
 const verificationFilters = new Set(["verified", "unverified"]);
-const taxonomyFilterTags = ["ai", "games", "security"];
+const taxonomyFilterTags = ["ai", "finance", "games", "security"];
 const taxonomyCatalogFilters = [
   ["VPN", matchesVpnTaxonomy],
   ["Bar", matchesBarTaxonomy],
@@ -167,17 +179,152 @@ const sortOptions = {
   ]
 };
 
+const discoverTopics = [
+  { id: "top", label: "Top Picks", mode: "top", matches: () => true },
+  { id: "gems", label: "Hidden Gems", mode: "gems", matches: () => true },
+  { id: "fresh", label: "Fresh", mode: "fresh", matches: () => true },
+  { id: "bar", label: "Bar Widgets", matches: (p) => p.category === "Widgets" || p.kind === "Bar widget" },
+  { id: "launchers", label: "Launchers", matches: (p) => (p.tags || []).includes("launcher") || p.kind === "Panel" || p.kind === "Overlay" },
+  { id: "media", label: "Media", matches: (p) => (p.tags || []).includes("media") },
+  { id: "themes", label: "Themes", matches: (p) => p.category === "Appearance" },
+  { id: "ai", label: "AI & Dev", matches: (p) => (p.tags || []).includes("ai") || p.category === "Developer Tools" },
+  { id: "system", label: "System", matches: (p) => p.category === "System" || p.category === "Hardware" },
+  { id: "games", label: "Games", matches: (p) => (p.tags || []).includes("games") },
+];
+
+const discoverTopicExamples = {
+  top: [
+    ["Minimize windows", "properly minimize windows or add a dock under my app bar"],
+    ["GitHub repos & agents", "overview of github repos, branches, actions and what I am working on with agents"],
+    ["Glassy menu bar", "glassy transparent frosted menu bar"],
+    ["Falling snow", "falling snow particles on top of windows"],
+  ],
+  gems: [
+    ["Glassy menu bar", "glassy transparent frosted menu bar"],
+    ["Floating workspaces", "configure individual workspace floating windows"],
+    ["Icon pack & hacker look", "icon pack to make my desktop look futuristic or hacker like"],
+    ["Logitech devices", "Logitech G mouse keyboard headset battery and controls"],
+  ],
+  fresh: [
+    ["Falling snow", "falling snow particles on top of windows"],
+    ["AI agents dashboard", "track Claude Code, Codex and AI agents"],
+    ["Lock screen themes", "custom lock screen and boot login greeter"],
+    ["Clipboard manager", "clipboard history manager and paste menu"],
+  ],
+  bar: [
+    ["Weather & forecast", "weather forecast widget in bar"],
+    ["Pomodoro timer", "pomodoro timer and focus tracker"],
+    ["Glassy menu bar", "glassy transparent frosted menu bar"],
+    ["Battery & power", "battery power indicator for laptop and wireless devices"],
+  ],
+  launchers: [
+    ["Minimize & dock", "properly minimize windows or add a dock under my app bar"],
+    ["Window switcher", "visual window switcher and alt-tab"],
+    ["App launcher", "fullscreen app launcher with fuzzy search"],
+    ["Clipboard menu", "clipboard history overlay menu"],
+  ],
+  media: [
+    ["Spotify in bar", "spotify music player controls in bar"],
+    ["Volume & mixer", "pipewire audio volume mixer and mic toggle"],
+    ["Bluetooth audio", "bluetooth headphones battery and device switcher"],
+    ["Audio visualizer", "audio spectrum equalizer visualizer"],
+  ],
+  themes: [
+    ["Icon pack & hacker look", "icon pack to make my desktop look futuristic or hacker like"],
+    ["Glassy menu bar", "glassy transparent frosted menu bar"],
+    ["Matrix rain", "matrix digital rain live wallpaper"],
+    ["Blur & rounding", "window blur transparency and corner rounding"],
+  ],
+  ai: [
+    ["GitHub repos & agents", "overview of github repos, branches, actions and what I am working on with agents"],
+    ["AI usage & quota", "track Claude Code and Codex AI usage limits"],
+    ["Local Ollama chat", "local Ollama AI assistant and chat"],
+    ["Docker & dev panel", "docker containers ports and dev dashboard"],
+  ],
+  system: [
+    ["CPU & GPU monitor", "CPU GPU RAM temperature system monitor"],
+    ["Logitech mouse & headset", "Logitech G mouse keyboard headset controls"],
+    ["VPN toggle", "wireguard tailscale VPN toggle in bar"],
+    ["Lock screen & login", "lock screen greeter and fingerprint unlock"],
+  ],
+  games: [
+    ["Falling snow", "falling snow particles on top of windows"],
+    ["Retro games", "retro arcade game in bar"],
+    ["Chess & puzzles", "chess or puzzle mini game"],
+    ["Gaming overlay", "steam gaming FPS overlay"],
+  ],
+};
+
+const discoverRefinementIgnore = new Set([
+  "bar", "quickshell", "hyprland", "omarchy", "plugin", "plugins", "widget", "widgets",
+  "panel", "overlay", "desktop", "system", "other", "with", "your", "from", "into", "that",
+  "this", "using", "shows", "clean", "simple", "quick", "built", "custom", "native", "live",
+]);
+
+function buildDiscoverRefinements(query, pool) {
+  const existing = new Set(
+    String(query || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/).filter(Boolean),
+  );
+  const counts = new Map();
+  for (const plugin of pool.slice(0, 18)) {
+    for (const rawTag of plugin.tags || []) {
+      const clean = String(rawTag).toLowerCase().trim();
+      if (!clean || clean.length < 2 || existing.has(clean) || discoverRefinementIgnore.has(clean)) continue;
+      counts.set(clean, (counts.get(clean) || 0) + 3);
+    }
+    const words = String(plugin.description || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, " ")
+      .split(/\s+/)
+      .filter((w) => w.length >= 4 && !existing.has(w) && !discoverRefinementIgnore.has(w) && !/^\d+$/.test(w));
+    const seenInDoc = new Set();
+    for (const w of words) {
+      if (seenInDoc.has(w)) continue;
+      seenInDoc.add(w);
+      counts.set(w, (counts.get(w) || 0) + 1);
+    }
+  }
+  return [...counts.entries()]
+    .filter(([, score]) => score >= 3)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 4)
+    .map(([term]) => term);
+}
+
+const savedPluginsStorageKey = "omarchy-saved-plugins";
+function loadSavedPlugins() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(savedPluginsStorageKey) || "[]");
+    return new Set(Array.isArray(raw) ? raw.filter((v) => typeof v === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+function persistSavedPlugins(savedSet) {
+  try {
+    localStorage.setItem(savedPluginsStorageKey, JSON.stringify([...savedSet]));
+  } catch {}
+}
+
 const state = {
   plugins: [],
   terms: [],
   query: "",
   source: "community",
+  compat: "all",
   category: "all",
   sort: "added",
   page: 1,
   showAll: false,
   view: "cards",
   selected: "",
+  discoverTopic: "top",
+  discoverQuery: "",
+  discoverCompatOnly: true,
+  discoverSavedOnly: false,
+  discoverSeed: 0,
+  discoverIndex: 0,
+  savedPlugins: loadSavedPlugins(),
   engagement: {},
   engagementAuthoritative: {},
   engagementEnabled: false,
@@ -185,6 +332,9 @@ const state = {
 };
 
 const grid = document.querySelector("#plugin-grid");
+const heroBrowseLabel = document.querySelector("#hero-browse-label");
+const heroAuthorStat = document.querySelector("#hero-author-stat");
+const heroAuthorSep = document.querySelector("#hero-author-sep");
 const catalogTitle = document.querySelector("#catalog-title");
 const count = document.querySelector("#plugin-count");
 const countLabel = document.querySelector("#plugin-count-label");
@@ -192,6 +342,7 @@ const pluginAuthors = document.querySelector("#plugin-authors");
 const pluginAuthorCount = document.querySelector("#plugin-author-count");
 const empty = document.querySelector("#empty-state");
 const sourcesRoot = document.querySelector("#source-filters");
+const compatFilterButton = document.querySelector("#compat-filter");
 const categoriesRoot = document.querySelector("#category-filters");
 const search = document.querySelector("#search-input");
 const searchTerms = document.querySelector("#search-terms");
@@ -213,6 +364,13 @@ const viewButton = document.querySelector("#catalog-view-button");
 const viewLabel = document.querySelector("#catalog-view-label");
 const viewDock = document.querySelector("#catalog-view-dock");
 const viewDockButton = document.querySelector("#catalog-view-dock-button");
+const viewDockAction = document.querySelector("#catalog-view-dock-action");
+const viewDockFill = document.querySelector("#catalog-view-dock-fill");
+const viewDockPrev = document.querySelector("#catalog-view-dock-prev");
+const viewDockNext = document.querySelector("#catalog-view-dock-next");
+const viewDockSearch = document.querySelector("#catalog-view-dock-search");
+const viewDockTop = document.querySelector("#catalog-view-dock-top");
+const loadSentinel = document.querySelector("#catalog-load-sentinel");
 const viewMode = document.querySelector("#catalog-view-mode");
 const splitRoot = document.querySelector("#catalog-split");
 const splitGrid = document.querySelector("#split-grid");
@@ -226,6 +384,26 @@ const splitPagePrevious = document.querySelector("#split-page-previous");
 const splitPageNext = document.querySelector("#split-page-next");
 const splitPageInput = document.querySelector("#split-page-input");
 const splitPageTotal = document.querySelector("#split-page-total");
+const discoverRoot = document.querySelector("#catalog-discover");
+const discoverAskInput = document.querySelector("#discover-ask-input");
+const discoverAskClear = document.querySelector("#discover-ask-clear");
+const discoverAskExamples = document.querySelector("#discover-ask-examples");
+const discoverTopicsRoot = document.querySelector("#discover-topics");
+const discoverCompatBtn = document.querySelector("#discover-compat");
+const discoverSavedTab = document.querySelector("#discover-saved-tab");
+const discoverSavedCount = document.querySelector("#discover-saved-count");
+const discoverSavedClear = document.querySelector("#discover-saved-clear");
+const discoverCounter = document.querySelector("#discover-counter");
+const discoverStage = document.querySelector("#discover-stage");
+const discoverPrev = document.querySelector("#discover-prev");
+const discoverNext = document.querySelector("#discover-next");
+const discoverShuffle = document.querySelector("#discover-shuffle");
+const discoverStrip = document.querySelector("#discover-strip");
+const discoverLightbox = document.querySelector("#discover-lightbox");
+const intentFallback = document.querySelector("#intent-fallback");
+const intentFallbackSummary = document.querySelector("#intent-fallback-summary");
+const intentFallbackGrid = document.querySelector("#intent-fallback-grid");
+const intentOpenDiscover = document.querySelector("#intent-open-discover");
 const categoryBar = document.querySelector(".category-bar");
 const clearFilters = document.querySelector("#clear-filters");
 const viewDockStatus = document.querySelector("#catalog-view-dock-status");
@@ -236,6 +414,15 @@ let viewScrollFrame = 0;
 let searchCompletions = [];
 let activeSuggestion = -1;
 let searchBlurTimer = 0;
+let catalogInView = false;
+let showAllVisible = [];
+let showAllRendered = 0;
+let showAllQueryKey = "";
+let pageRenderFrame = 0;
+let hasRenderedCatalog = false;
+let categoryCountsCache = { source: "", compat: "", plugins: null, filters: null };
+let lastCatalogTotal = 0;
+let lastCatalogPageState = null;
 
 function sourcePlugins() {
   return state.plugins.filter((plugin) => (plugin.sourceType || "community") === state.source);
@@ -661,6 +848,7 @@ function searchScopePlugins() {
   return sourcePlugins().filter((plugin) => (
     matchesCatalogFilter(plugin)
     && (!verificationFilters.has(state.sort) || matchesVerificationStatus(plugin, state.sort))
+    && (state.source !== "community" || matchesOmarchyCompat(plugin, state.compat))
   ));
 }
 
@@ -680,7 +868,7 @@ function catalogRanks() {
 
 function filteredPlugins() {
   const key = JSON.stringify([
-    state.plugins.length, state.source, state.category, state.sort, state.terms, state.query, engagementVersion,
+    state.plugins.length, state.source, state.category, state.sort, state.compat, state.terms, state.query, engagementVersion,
   ]);
   if (filteredCache.key === key) return filteredCache.value;
   const value = computeFilteredPlugins();
@@ -688,22 +876,27 @@ function filteredPlugins() {
   return value;
 }
 
+const textCollator = new Intl.Collator();
+
 function computeFilteredPlugins() {
-  const result = searchScopePlugins().filter((plugin) => pluginMatchesActiveSearch(plugin));
+  const hasSearch = state.terms.length > 0 || Boolean(state.query.trim());
+  const result = hasSearch
+    ? searchScopePlugins().filter((plugin) => pluginMatchesActiveSearch(plugin))
+    : [...searchScopePlugins()];
 
   const ranks = state.sort === "rank" ? catalogRanks() : new Map();
   const sorters = {
-    added: (a, b) => listingTime(b) - listingTime(a) || a.name.localeCompare(b.name),
+    added: (a, b) => listingTime(b) - listingTime(a) || textCollator.compare(a.name, b.name),
     updated: compareRecentlyUpdated,
-    stars: (a, b) => (b.stars || 0) - (a.stars || 0) || a.name.localeCompare(b.name),
+    stars: (a, b) => (b.stars || 0) - (a.stars || 0) || textCollator.compare(a.name, b.name),
     views: (a, b) => comparePluginEngagement(a, b, state.engagement, "views"),
     copies: (a, b) => comparePluginEngagement(a, b, state.engagement, "copies"),
     hearts: (a, b) => comparePluginEngagement(a, b, state.engagement, "hearts"),
     installRate: (a, b) => comparePluginInstallRate(a, b, state.engagement),
     rank: (a, b) => (ranks.get(a.id)?.overall || Infinity) - (ranks.get(b.id)?.overall || Infinity)
-      || String(a.name || "").localeCompare(String(b.name || "")),
-    name: (a, b) => a.name.localeCompare(b.name),
-    kind: (a, b) => (a.kind || "").localeCompare(b.kind || "") || a.name.localeCompare(b.name)
+      || textCollator.compare(String(a.name || ""), String(b.name || "")),
+    name: (a, b) => textCollator.compare(a.name, b.name),
+    kind: (a, b) => textCollator.compare(a.kind || "", b.kind || "") || textCollator.compare(a.name, b.name)
   };
 
   const sorter = sorters[state.sort] || sorters[sourceDefaultSort()];
@@ -729,6 +922,7 @@ function pluginCardFocusToken(element = document.activeElement) {
   let control = "details";
   if (element.matches?.("[data-plugin-heart]")) control = "heart";
   else if (element.matches?.("[data-verification-tooltip]")) control = "verification";
+  else if (element.matches?.("[data-compat-tooltip], [data-compat-link]")) control = "compat";
   else if (element.matches?.("[data-copy-command]")) control = "copy";
   else if (element.matches?.(".plugin-author button")) control = "author";
   else if (element.matches?.(".builtin-source-action")) control = "source";
@@ -742,6 +936,7 @@ function restorePluginCardFocus(token) {
   if (!card) return false;
   const selectors = {
     author: ".plugin-author button",
+    compat: "[data-compat-tooltip], [data-compat-link]",
     copy: "[data-copy-command]",
     details: ".plugin-card-link",
     heart: "[data-plugin-heart]",
@@ -773,8 +968,8 @@ function applyAuthoritativeEngagement(pluginId, result, {
   updatePluginHeart(document, pluginId, next, {
     hearted: hasPluginHeart(pluginId),
   });
-  if (state.sort === sortMetric || state.sort === "rank") {
-    render();
+  if (!discoverView() && (state.sort === sortMetric || state.sort === "rank")) {
+    render({ preserveShowAllRange: true, ensurePluginId: focusToken?.pluginId || pluginId });
     if (!restorePluginCardFocus(focusToken) && focusToken) focusCatalogResult();
   } else if (splitView()) {
     refreshSplitRanks();
@@ -830,11 +1025,39 @@ function verificationBadge(plugin) {
   </span>`;
 }
 
+function compatBadge(plugin) {
+  const compat = pluginOmarchyCompatState(plugin);
+  if (!compat) return "";
+  const fixHref = compat.status === "needs-fixes" ? compatCheckerUrl(plugin) : "";
+  if (fixHref) {
+    const tooltipText = `${compat.explanation} Click to inspect & get AI fix prompt.`;
+    return `<span class="card-compat is-${compat.status}">
+      <a class="card-compat-trigger card-compat-link" href="${escapeHtml(fixHref)}" data-compat-link aria-label="${escapeHtml(`Omarchy ${compat.label}. ${tooltipText}`)}">
+        <span class="card-compat-marker">${escapeHtml(compat.label)}</span>
+      </a>
+      <span class="card-compat-tooltip" role="tooltip" aria-hidden="true">${escapeHtml(tooltipText)}</span>
+    </span>`;
+  }
+  return `<span class="card-compat is-${compat.status}">
+    <button class="card-compat-trigger" type="button" data-compat-tooltip aria-expanded="false" aria-label="${escapeHtml(`Omarchy ${compat.label}. ${compat.explanation}`)}">
+      <span class="card-compat-marker">${escapeHtml(compat.label)}</span>
+    </button>
+    <span class="card-compat-tooltip" role="tooltip" aria-hidden="true">${escapeHtml(compat.explanation)}</span>
+  </span>`;
+}
+
 function closeVerificationTooltips(except = null) {
   document.querySelectorAll("[data-verification-tooltip]").forEach((button) => {
     if (button === except) return;
     button.setAttribute("aria-expanded", "false");
     const container = button.closest(".card-verification");
+    container?.classList.remove("is-open");
+    container?.classList.add("is-dismissed");
+  });
+  document.querySelectorAll("[data-compat-tooltip]").forEach((button) => {
+    if (button === except) return;
+    button.setAttribute("aria-expanded", "false");
+    const container = button.closest(".card-compat");
     container?.classList.remove("is-open");
     container?.classList.add("is-dismissed");
   });
@@ -882,9 +1105,10 @@ function pluginCard(plugin, { showNew = false, previewBack = "", gemTimes = null
     : showNew && isRecentlyAdded(plugin)
       ? '<span class="card-activity-state is-new">New</span>'
       : "";
+  const compatState = compatBadge(plugin);
   const verificationState = verificationBadge(plugin);
-  const cardStates = activityState || verificationState
-    ? `<div class="card-status-line">${activityState}${verificationState}</div>`
+  const cardStates = activityState || compatState || verificationState
+    ? `<div class="card-status-line">${activityState}${compatState}${verificationState}</div>`
     : "";
   const previewSource = plugin.previewThumbnail || plugin.previewImage;
   const preview = previewSource
@@ -961,6 +1185,45 @@ function bindCardActions(root) {
       event.stopPropagation();
     });
   });
+  root.querySelectorAll("[data-compat-tooltip]").forEach((button) => {
+    button.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const expanded = button.getAttribute("aria-expanded") !== "true";
+      closeVerificationTooltips(button);
+      button.setAttribute("aria-expanded", String(expanded));
+      const container = button.closest(".card-compat");
+      container?.classList.toggle("is-open", expanded);
+      container?.classList.toggle("is-dismissed", !expanded);
+    });
+    button.addEventListener("focus", () => {
+      button.closest(".card-compat")?.classList.remove("is-dismissed");
+    });
+    button.addEventListener("pointerenter", () => {
+      button.closest(".card-compat")?.classList.remove("is-dismissed");
+    });
+    button.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      button.setAttribute("aria-expanded", "false");
+      const container = button.closest(".card-compat");
+      container?.classList.remove("is-open");
+      container?.classList.add("is-dismissed");
+      event.stopPropagation();
+    });
+  });
+  root.querySelectorAll("[data-compat-link]").forEach((link) => {
+    link.addEventListener("focus", () => {
+      link.closest(".card-compat")?.classList.remove("is-dismissed");
+    });
+    link.addEventListener("pointerenter", () => {
+      link.closest(".card-compat")?.classList.remove("is-dismissed");
+    });
+    link.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      link.closest(".card-compat")?.classList.add("is-dismissed");
+      event.stopPropagation();
+    });
+  });
   root.querySelectorAll("[data-plugin-heart]").forEach((button) => {
     button.addEventListener("click", () => heartPlugin(button));
   });
@@ -1034,14 +1297,16 @@ function cardPreviewBack(plugin) {
 function setupPreviewFlip(root) {
   if (root.dataset.previewFlipReady === "true") return;
   root.dataset.previewFlipReady = "true";
+  let activeFlip = null;
   const sync = (event) => {
-    root.querySelectorAll(".plugin-preview-flip").forEach((flip) => {
-      const rect = flip.getBoundingClientRect();
-      const inside = event?.pointerType === "mouse"
-        && event.clientX >= rect.left && event.clientX <= rect.right
-        && event.clientY >= rect.top && event.clientY <= rect.bottom;
-      flip.classList.toggle("is-flipped", inside);
-    });
+    const nextFlip = event?.pointerType === "mouse"
+      ? event.target?.closest?.(".plugin-preview-flip") || null
+      : null;
+    const validFlip = nextFlip && root.contains(nextFlip) ? nextFlip : null;
+    if (activeFlip === validFlip) return;
+    activeFlip?.classList.remove("is-flipped");
+    activeFlip = validFlip;
+    activeFlip?.classList.add("is-flipped");
   };
   root.addEventListener("pointermove", sync);
   root.addEventListener("pointerleave", () => sync());
@@ -1118,7 +1383,7 @@ const loadingLandedCard = `
 function renderCatalogLoading() {
   catalogSection.setAttribute("aria-busy", "true");
   pagination.hidden = true;
-  grid.innerHTML = loadingPluginCard.repeat(pluginsPerPage);
+  grid.innerHTML = loadingPluginCard.repeat(loadingSkeletonCount);
   sourcesRoot.innerHTML = '<span class="skeleton-line is-chip" aria-hidden="true"></span>'.repeat(2);
   categoriesRoot.innerHTML = '<span class="skeleton-line is-chip" aria-hidden="true"></span>'.repeat(10);
   if (!recentRows) return;
@@ -1205,23 +1470,145 @@ function renderRecentlyAdded() {
   }
 }
 
+function isCatalogSectionInView() {
+  if (!catalogSection) return false;
+  const rect = catalogSection.getBoundingClientRect();
+  return rect.top < window.innerHeight - 40 && rect.bottom > 40;
+}
+
+function visibleCardCountInViewport() {
+  const cards = grid.children;
+  const totalCards = cards.length;
+  if (!totalCards) return 0;
+  const cutoff = window.innerHeight - 72;
+  let low = 0;
+  let high = totalCards - 1;
+  let lastVisible = 0;
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    if (cards[mid].getBoundingClientRect().top <= cutoff) {
+      lastVisible = mid + 1;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return Math.max(1, Math.min(totalCards, lastVisible));
+}
+
+function dockContextPrefix() {
+  if (state.category !== "all") return catalogFilterLabel(state.category);
+  if (state.source === "builtin") return "Built-in";
+  if (state.terms.length > 0 || Boolean(state.query.trim())) return "Results";
+  if (verificationFilters.has(state.sort)) return state.sort === "verified" ? "Verified" : "Unverified";
+  return "";
+}
+
+function syncViewDock(totalItems = lastCatalogTotal, pageState = lastCatalogPageState) {
+  if (!viewDock || !pageState) return;
+  const inCatalog = !splitView() && !discoverView() && (catalogInView || isCatalogSectionInView());
+  const controls = catalogViewControls(totalItems, state.showAll, pluginsPerPage, { inCatalog });
+  const visible = !splitView() && !discoverView() && !controls.dockHidden;
+  viewDock.hidden = !visible;
+  document.body.classList.toggle("catalog-show-all", visible);
+  const sourceLabel = state.source === "builtin" ? "built-in" : "community";
+  const prefix = dockContextPrefix();
+  const withPrefix = (text) => (prefix ? `${prefix} · ${text}` : text);
+  const paginated = !state.showAll && totalItems > pluginsPerPage;
+  if (viewDockPrev) {
+    viewDockPrev.hidden = !paginated;
+    viewDockPrev.disabled = !pageState.hasPrevious;
+    viewDockPrev.setAttribute("aria-label", pageState.hasPrevious
+      ? `Go to plugin page ${pageState.page - 1}`
+      : "No previous plugin page");
+  }
+  if (viewDockNext) {
+    viewDockNext.hidden = !paginated;
+    viewDockNext.disabled = !pageState.hasNext;
+    viewDockNext.setAttribute("aria-label", pageState.hasNext
+      ? `Go to plugin page ${pageState.page + 1}`
+      : "No next plugin page");
+  }
+  if (viewDockButton) {
+    viewDockButton.hidden = !state.showAll && totalItems <= pluginsPerPage;
+  }
+  if (totalItems === 0) {
+    viewDockStatus.textContent = `No ${sourceLabel} plugins found`;
+    if (viewDockAction) {
+      viewDockAction.innerHTML = `${pluginsPerPage} / page <span aria-hidden="true">↑</span>`;
+    }
+    if (viewDockFill) viewDockFill.style.width = "0%";
+    return;
+  }
+  const seenInDom = visibleCardCountInViewport();
+  if (state.showAll) {
+    const current = Math.min(totalItems, seenInDom);
+    viewDockStatus.textContent = withPrefix(`${current} / ${totalItems}`);
+    if (viewDockAction) {
+      viewDockAction.innerHTML = `${pluginsPerPage} / page <span aria-hidden="true">↑</span>`;
+    }
+    const percent = Math.max(1, Math.min(100, (current / totalItems) * 100));
+    if (viewDockFill) viewDockFill.style.width = `${percent.toFixed(1)}%`;
+    return;
+  }
+  if (totalItems > pluginsPerPage) {
+    const pageCount = Math.max(1, pageState.end - pageState.start);
+    const localSeen = Math.min(pageCount, seenInDom);
+    const current = pageState.start + localSeen;
+    viewDockStatus.textContent = withPrefix(`${current} / ${pageState.end} · ${totalItems}`);
+    if (viewDockAction) {
+      viewDockAction.innerHTML = 'Show all <span aria-hidden="true">↓</span>';
+    }
+    const percent = Math.max(1, Math.min(100, (localSeen / pageCount) * 100));
+    if (viewDockFill) viewDockFill.style.width = `${percent.toFixed(1)}%`;
+    return;
+  }
+  const current = Math.min(totalItems, seenInDom);
+  viewDockStatus.textContent = withPrefix(`${current} / ${totalItems}`);
+  const percent = Math.max(1, Math.min(100, (current / totalItems) * 100));
+  if (viewDockFill) viewDockFill.style.width = `${percent.toFixed(1)}%`;
+}
+
+function appendShowAllBatch(count = showAllBatchSize) {
+  if (!state.showAll || showAllRendered >= showAllVisible.length) {
+    if (loadSentinel) loadSentinel.hidden = true;
+    return 0;
+  }
+  const end = Math.min(showAllVisible.length, showAllRendered + count);
+  const batch = showAllVisible.slice(showAllRendered, end);
+  if (!batch.length) {
+    if (loadSentinel) loadSentinel.hidden = true;
+    return 0;
+  }
+  const template = document.createElement("template");
+  template.innerHTML = batch
+    .map((plugin) => pluginCard(plugin, { showNew: true, previewBack: cardPreviewBack(plugin) }))
+    .join("");
+  bindCardActions(template.content);
+  grid.append(template.content);
+  showAllRendered = end;
+  if (loadSentinel) loadSentinel.hidden = showAllRendered >= showAllVisible.length;
+  syncViewDock(lastCatalogTotal, lastCatalogPageState);
+  return batch.length;
+}
+
 function renderPagination(totalItems, pageState) {
-  const controls = catalogViewControls(totalItems, state.showAll, pluginsPerPage);
-  document.body.classList.toggle("catalog-show-all", controls.reserveDockSpace);
-  pagination.hidden = controls.paginationHidden || splitView();
+  lastCatalogTotal = totalItems;
+  lastCatalogPageState = pageState;
+  const controls = catalogViewControls(totalItems, state.showAll, pluginsPerPage, {
+    inCatalog: !splitView() && !discoverView() && (catalogInView || isCatalogSectionInView()),
+  });
+  pagination.hidden = controls.paginationHidden || splitView() || discoverView();
   splitPagePrevious.disabled = !pageState.hasPrevious;
   splitPageNext.disabled = !pageState.hasNext;
   splitPageInput.value = String(pageState.page);
   splitPageInput.max = String(pageState.totalPages);
   splitPageTotal.textContent = `of ${pageState.totalPages} · ${pageSize()} per page`;
-  viewToggle.hidden = controls.browseAllHidden || splitView();
-  viewDock.hidden = controls.dockHidden;
+  viewToggle.hidden = controls.browseAllHidden || splitView() || discoverView();
   const sourceLabel = state.source === "builtin" ? "built-in" : "community";
   viewLabel.textContent = `Browse all ${totalItems} ${sourceLabel} plugin${totalItems === 1 ? "" : "s"}`;
-  viewDockStatus.textContent = totalItems === 0
-    ? `No ${sourceLabel} plugins found`
-    : `Showing all ${totalItems} ${sourceLabel} plugin${totalItems === 1 ? "" : "s"}`;
-  viewButton.setAttribute("aria-expanded", "false");
+  viewButton.setAttribute("aria-expanded", String(state.showAll));
+  syncViewDock(totalItems, pageState);
   previousPage.disabled = !pageState.hasPrevious;
   nextPage.disabled = !pageState.hasNext;
   previousPageLabel.textContent = pageState.hasPrevious ? `Page ${pageState.page - 1}` : "First page";
@@ -1272,12 +1659,12 @@ function splitStatRow(metric, label, icon, rank, value) {
     </div>`;
 }
 
-function renderSplitView(pagePlugins) {
+function renderSplitView(pagePlugins, totalCount = pagePlugins.length) {
   const ranks = catalogRanks();
   if (!pagePlugins.some((plugin) => plugin.id === state.selected)) state.selected = pagePlugins[0]?.id || "";
   splitGrid.innerHTML = pagePlugins.map((plugin) => splitTile(plugin, state.engagementLoaded ? ranks.get(plugin.id) : null)).join("");
   splitGrid.classList.toggle("is-full", pagePlugins.length >= pageSize());
-  splitPanelCount.textContent = `${pagePlugins.length} of ${sourcePlugins().length}`;
+  splitPanelCount.textContent = `${pagePlugins.length} of ${totalCount}`;
   splitTopRank.hidden = !state.engagementEnabled;
   splitTopRank.setAttribute("aria-pressed", String(state.sort === "rank"));
   const tiles = [...splitGrid.querySelectorAll("[data-split-plugin]")];
@@ -1440,24 +1827,19 @@ function renderSplitStats(plugin) {
 }
 
 function setCatalogView(view) {
-  state.view = view === "split" ? "split" : "cards";
-  storeCatalogView(state.view);
+  state.view = view === "split" ? "split" : view === "discover" ? "discover" : "cards";
+  if (state.view !== "discover") storeCatalogView(state.view);
   viewMode.querySelectorAll("[data-view]").forEach((button) => {
     button.setAttribute("aria-pressed", String(button.dataset.view === state.view));
   });
   document.body.classList.toggle("catalog-split-view", splitView());
+  document.body.classList.toggle("catalog-discover-view", discoverView());
   if (splitView()) splitFilters.append(categoriesRoot);
   else categoryBar.insertBefore(categoriesRoot, clearFilters);
 }
 
 function placeViewDock() {
-  if (!state.showAll) {
-    document.querySelector("#site-footer")?.before(viewDock);
-    return;
-  }
-  const cards = grid.querySelectorAll(".plugin-card");
-  if (cards.length > pluginsPerPage) grid.insertBefore(viewDock, cards[pluginsPerPage]);
-  else grid.after(viewDock);
+  document.querySelector("#site-footer")?.before(viewDock);
 }
 
 function cancelViewScroll() {
@@ -1500,6 +1882,7 @@ function focusCatalogResult() {
 
 function catalogControlFocusToken(active) {
   if (active === searchClear) return { type: "search-clear" };
+  if (active === compatFilterButton) return { type: "compat" };
   const sourceButton = active?.closest?.("[data-source]");
   if (sourceButton && sourcesRoot.contains(sourceButton)) return { type: "source" };
   const categoryButton = active?.closest?.("[data-category]");
@@ -1516,6 +1899,8 @@ function restoreCatalogControlFocus(token) {
   let target = null;
   if (token?.type === "search-clear") {
     target = searchClear.hidden ? search : searchClear;
+  } else if (token?.type === "compat") {
+    target = compatFilterButton && !compatFilterButton.hidden ? compatFilterButton : null;
   } else if (token?.type === "source") {
     target = [...sourcesRoot.querySelectorAll("[data-source]")]
       .find((button) => button.dataset.source === state.source);
@@ -1535,12 +1920,408 @@ function splitView() {
   return state.view === "split";
 }
 
+function discoverView() {
+  return state.view === "discover";
+}
+
+function discoverHash(id, seed) {
+  let hash = (2166136261 ^ seed) >>> 0;
+  const text = String(id || "");
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  hash ^= hash >>> 15;
+  hash = Math.imul(hash, 0x2c1b3c6d) >>> 0;
+  hash ^= hash >>> 12;
+  hash = Math.imul(hash, 0x297a2d39) >>> 0;
+  return (hash ^ (hash >>> 15)) >>> 0;
+}
+
+let discoverPoolCache = { key: "", value: [] };
+let discoverMatchMap = new Map();
+let intentIndexCache = { plugins: null, index: null };
+const preloadedDiscoverUrls = new Set();
+
+function getIntentIndex() {
+  if (intentIndexCache.plugins === state.plugins && intentIndexCache.index) {
+    return intentIndexCache.index;
+  }
+  const community = state.plugins.filter((plugin) => (
+    (plugin.sourceType || "community") === "community" && !plugin.placeholder
+  ));
+  const index = buildIntentIndex(community);
+  intentIndexCache = { plugins: state.plugins, index };
+  return index;
+}
+
+function preloadDiscoverImage(plugin) {
+  const url = plugin?.previewImage || plugin?.previewThumbnail;
+  if (!url || preloadedDiscoverUrls.has(url)) return;
+  preloadedDiscoverUrls.add(url);
+  const img = new Image();
+  img.decoding = "async";
+  img.src = url;
+}
+
+function openDiscoverLightbox(src, alt) {
+  if (!discoverLightbox || !src || discoverLightbox.open) return;
+  const closeButton = document.createElement("button");
+  closeButton.className = "lightbox-close";
+  closeButton.type = "button";
+  closeButton.setAttribute("aria-label", "Close preview");
+  closeButton.textContent = "×";
+
+  const fullImage = document.createElement("img");
+  fullImage.className = "lightbox-img";
+  fullImage.src = src;
+  fullImage.alt = alt || "Plugin preview";
+  fullImage.decoding = "async";
+
+  closeButton.addEventListener("click", () => discoverLightbox.close());
+  discoverLightbox.replaceChildren(closeButton, fullImage);
+  discoverLightbox.showModal();
+}
+
+function discoverPool() {
+  const savedKey = state.discoverSavedOnly ? [...state.savedPlugins].sort().join(",") : "";
+  const query = state.discoverQuery.trim();
+  const key = JSON.stringify([
+    state.plugins.length, state.discoverTopic, query, state.discoverCompatOnly, state.discoverSavedOnly, savedKey, state.discoverSeed, engagementVersion,
+  ]);
+  if (discoverPoolCache.key === key) return discoverPoolCache.value;
+  discoverMatchMap = new Map();
+  if (state.discoverSavedOnly) {
+    const saved = state.plugins.filter((plugin) => state.savedPlugins.has(plugin.id));
+    discoverPoolCache = { key, value: saved };
+    return saved;
+  }
+  if (query) {
+    const ranked = rankPluginsByIntent(query, getIntentIndex(), {
+      compatOnly: state.discoverCompatOnly,
+      limit: 60,
+    });
+    for (const item of ranked) discoverMatchMap.set(item.plugin.id, item.matched);
+    const list = ranked.map((item) => item.plugin);
+    discoverPoolCache = { key, value: list };
+    return list;
+  }
+  const topic = discoverTopics.find((item) => item.id === state.discoverTopic) || discoverTopics[0];
+  let candidates = state.plugins.filter((plugin) => (
+    (plugin.sourceType || "community") === "community"
+    && !plugin.placeholder
+    && topic.matches(plugin)
+    && (!state.discoverCompatOnly || plugin.omarchyCompat?.status === "ready")
+  ));
+  if (state.discoverSeed) {
+    const seed = state.discoverSeed;
+    candidates.sort((a, b) => {
+      const tierA = (a.previewImage || a.previewThumbnail) ? 0 : 1;
+      const tierB = (b.previewImage || b.previewThumbnail) ? 0 : 1;
+      if (tierA !== tierB) return tierA - tierB;
+      return discoverHash(a.id, seed) - discoverHash(b.id, seed);
+    });
+  } else if (topic.mode === "gems" && state.engagementEnabled && state.engagementLoaded) {
+    const gems = selectHiddenGems(candidates, state.engagement, { limit: 60 });
+    candidates = gems.length ? gems : candidates.sort((a, b) => comparePluginInstallRate(a, b, state.engagement));
+  } else if (topic.mode === "fresh") {
+    candidates.sort((a, b) => {
+      const tierA = (a.previewImage || a.previewThumbnail) ? 0 : 1;
+      const tierB = (b.previewImage || b.previewThumbnail) ? 0 : 1;
+      if (tierA !== tierB) return tierA - tierB;
+      return listingTime(b) - listingTime(a) || (b.stars || 0) - (a.stars || 0);
+    });
+  } else {
+    const ranks = state.engagementEnabled ? catalogRanks() : new Map();
+    candidates.sort((a, b) => {
+      const tierA = (a.previewImage || a.previewThumbnail) ? 0 : 1;
+      const tierB = (b.previewImage || b.previewThumbnail) ? 0 : 1;
+      if (tierA !== tierB) return tierA - tierB;
+      const rankA = ranks.get(a.id)?.overall || Infinity;
+      const rankB = ranks.get(b.id)?.overall || Infinity;
+      if (rankA !== rankB) return rankA - rankB;
+      return (b.stars || 0) - (a.stars || 0) || textCollator.compare(a.name || "", b.name || "");
+    });
+  }
+  discoverPoolCache = { key, value: candidates };
+  return candidates;
+}
+
+function toggleSavedPlugin(pluginId) {
+  if (!pluginId) return false;
+  let saved;
+  if (state.savedPlugins.has(pluginId)) {
+    state.savedPlugins.delete(pluginId);
+    saved = false;
+  } else {
+    state.savedPlugins.add(pluginId);
+    saved = true;
+  }
+  persistSavedPlugins(state.savedPlugins);
+  if (state.discoverSavedOnly && state.savedPlugins.size === 0) {
+    state.discoverSavedOnly = false;
+    state.discoverIndex = 0;
+  }
+  return saved;
+}
+
+function renderDiscoverView({ focusTarget = "" } = {}) {
+  if (!discoverRoot || !discoverStage || !discoverTopicsRoot) return;
+  const activeBefore = document.activeElement;
+  const hadSaveFocus = Boolean(activeBefore?.matches?.("[data-discover-save]"));
+  const hadExampleFocus = Boolean(discoverAskExamples?.contains(activeBefore));
+  const hasAskQuery = Boolean(state.discoverQuery.trim()) && !state.discoverSavedOnly;
+  if (discoverAskInput && discoverAskInput.value !== state.discoverQuery) {
+    discoverAskInput.value = state.discoverQuery;
+  }
+  if (discoverAskClear) discoverAskClear.hidden = !state.discoverQuery.trim();
+  if (discoverTopicsRoot.children.length !== discoverTopics.length) {
+    discoverTopicsRoot.innerHTML = discoverTopics.map((topic) => (
+      `<button class="discover-topic" type="button" data-discover-topic="${escapeHtml(topic.id)}" aria-pressed="false">${escapeHtml(topic.label)}</button>`
+    )).join("");
+  }
+  discoverTopicsRoot.querySelectorAll("[data-discover-topic]").forEach((button) => {
+    const active = !state.discoverSavedOnly && !hasAskQuery && state.discoverTopic === button.dataset.discoverTopic;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  });
+  if (discoverCompatBtn) {
+    discoverCompatBtn.classList.toggle("active", state.discoverCompatOnly && !state.discoverSavedOnly);
+    discoverCompatBtn.setAttribute("aria-pressed", String(state.discoverCompatOnly && !state.discoverSavedOnly));
+    discoverCompatBtn.hidden = false;
+    discoverCompatBtn.disabled = state.discoverSavedOnly;
+  }
+  if (discoverSavedTab && discoverSavedCount) {
+    const savedTotal = state.savedPlugins.size;
+    discoverSavedTab.hidden = false;
+    discoverSavedTab.disabled = savedTotal === 0 && !state.discoverSavedOnly;
+    discoverSavedTab.classList.toggle("active", state.discoverSavedOnly);
+    discoverSavedTab.setAttribute("aria-pressed", String(state.discoverSavedOnly));
+    discoverSavedCount.textContent = String(savedTotal);
+    if (discoverSavedClear) discoverSavedClear.hidden = savedTotal === 0;
+  }
+  if (discoverShuffle) {
+    discoverShuffle.classList.toggle("active", Boolean(state.discoverSeed) && !state.discoverSavedOnly && !hasAskQuery);
+    discoverShuffle.hidden = false;
+    discoverShuffle.disabled = state.discoverSavedOnly || hasAskQuery;
+  }
+  const pool = discoverPool();
+  if (discoverAskExamples) {
+    if (hasAskQuery) {
+      const refinements = buildDiscoverRefinements(state.discoverQuery, pool);
+      if (refinements.length) {
+        discoverAskExamples.innerHTML = `<span>Refine:</span>${refinements.map((term) => (
+          `<button type="button" data-discover-refine="${escapeHtml(term)}">+ ${escapeHtml(displayTaxonomyTag(term))}</button>`
+        )).join("")}`;
+      } else {
+        discoverAskExamples.innerHTML = `<span>Matches:</span><span class="discover-examples-note">${pool.length} plugin${pool.length === 1 ? "" : "s"} found</span>`;
+      }
+    } else {
+      const examples = discoverTopicExamples[state.discoverTopic] || discoverTopicExamples.top;
+      discoverAskExamples.innerHTML = `<span>Try:</span>${examples.map(([label, query]) => (
+        `<button type="button" data-discover-example="${escapeHtml(query)}">${escapeHtml(label)}</button>`
+      )).join("")}`;
+    }
+    discoverAskExamples.hidden = false;
+  }
+  if (!pool.length) {
+    discoverCounter.textContent = "0 plugins";
+    const emptyTitle = state.discoverSavedOnly
+      ? "No saved plugins yet"
+      : hasAskQuery
+        ? "No close matches for that description"
+        : "No plugins match this topic";
+    const emptyHint = state.discoverSavedOnly
+      ? "Use Save while browsing to collect plugins you want to try."
+      : hasAskQuery && state.discoverCompatOnly
+        ? "Try disabling “Compatible” — some matching plugins may just need a quick Qt 6.12 update."
+        : "Try simpler keywords or pick one of the topics above.";
+    discoverStage.innerHTML = `<div class="discover-empty"><h3>${escapeHtml(emptyTitle)}</h3><p>${escapeHtml(emptyHint)}</p></div>`;
+    discoverStrip.innerHTML = "";
+    discoverPrev.disabled = true;
+    discoverNext.disabled = true;
+    if (discoverShuffle) discoverShuffle.disabled = true;
+    return;
+  }
+  const total = pool.length;
+  state.discoverIndex = ((state.discoverIndex % total) + total) % total;
+  const plugin = pool[state.discoverIndex];
+  discoverCounter.textContent = `${state.discoverIndex + 1} / ${total}`;
+  discoverPrev.disabled = total <= 1;
+  discoverNext.disabled = total <= 1;
+  if (discoverShuffle) discoverShuffle.disabled = total <= 1 || state.discoverSavedOnly || hasAskQuery;
+
+  // Preload next 2 images for instant flicker-free browsing
+  if (total > 1) preloadDiscoverImage(pool[(state.discoverIndex + 1) % total]);
+  if (total > 2) preloadDiscoverImage(pool[(state.discoverIndex + 2) % total]);
+
+  const detailHref = `plugin.html?id=${encodeURIComponent(plugin.id)}`;
+  const previewSrc = plugin.previewImage || plugin.previewThumbnail || "";
+  const preview = previewSrc
+    ? `<button class="discover-media discover-media-zoom" type="button" data-discover-zoom="${escapeHtml(previewSrc)}" aria-label="${escapeHtml(`Zoom ${plugin.name} screenshot`)}">
+         <img src="${escapeHtml(previewSrc)}" alt="${escapeHtml(plugin.name)} preview" decoding="async">
+         <span class="discover-zoom-hint" aria-hidden="true">Zoom</span>
+       </button>`
+    : `<a class="discover-media" href="${escapeHtml(detailHref)}" aria-label="${escapeHtml(`Open ${plugin.name} details`)}">
+         <span class="discover-stage-mark" aria-hidden="true">${escapeHtml(plugin.initials || plugin.name?.slice(0, 2) || "OP")}</span>
+       </a>`;
+  const activityState = isRecentlyUpdated(plugin)
+    ? '<span class="card-activity-state is-updated">Updated</span>'
+    : isRecentlyAdded(plugin)
+      ? '<span class="card-activity-state is-new">New</span>'
+      : "";
+  const compatState = compatBadge(plugin);
+  const verificationState = verificationBadge(plugin);
+  const cardStates = activityState || compatState || verificationState
+    ? `<div class="card-status-line discover-status-line">${activityState}${compatState}${verificationState}</div>`
+    : "";
+  const { stars, heart, rankLine } = cardBadges(plugin);
+  const socialCluster = stars || heart || rankLine
+    ? `<div class="discover-social">${stars}${heart}${rankLine}</div>`
+    : "";
+  const engagementHtml = pluginEngagement(plugin);
+  const isSaved = state.savedPlugins.has(plugin.id);
+  const tags = (plugin.tags || []).slice(0, 5).map((tag) => {
+    const label = displayTaxonomyTag(tag);
+    return `<a class="discover-tag" href="index.html?${escapeHtml(new URLSearchParams({ tag }).toString())}#catalog">${escapeHtml(label)}</a>`;
+  }).join("");
+  const copyAction = plugin.installAvailable && plugin.installCommand
+    ? `<button class="button market-secondary discover-copy-btn" type="button" data-discover-copy="${escapeHtml(plugin.id)}" data-copy-command="${escapeHtml(plugin.installCommand)}" data-plugin-id="${escapeHtml(plugin.id)}"><span data-copy-label>Copy install</span></button>`
+    : `<span class="discover-manual-chip">${escapeHtml(plugin.upstreamCheckStatus === "failed" ? "Unavailable" : "Manual")}</span>`;
+  const sourceUrl = plugin.sourceUrl || plugin.repo || "";
+  const safeSourceUrl = /^https?:\/\//i.test(sourceUrl) ? sourceUrl : "";
+  const xShareUrl = pluginShareIntentUrl(plugin);
+  const xShareAction = `<a class="button market-secondary discover-icon-btn has-control-tooltip" href="${escapeHtml(xShareUrl)}" target="_blank" rel="noreferrer" aria-label="Share ${escapeHtml(plugin.name)} on X">${xMarkIcon("x-share-icon")}<span class="control-tooltip" role="tooltip" aria-hidden="true">Share on X</span></a>`;
+  const sourceAction = safeSourceUrl
+    ? `<a class="button market-secondary discover-icon-btn has-control-tooltip" href="${escapeHtml(safeSourceUrl)}" target="_blank" rel="noreferrer" aria-label="View ${escapeHtml(plugin.name)} source on GitHub"><svg class="discover-github-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 .2a8 8 0 0 0-2.53 15.59c.4.07.55-.17.55-.38l-.01-1.49c-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.42 7.42 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48l-.01 2.2c0 .21.15.46.55.38A8.01 8.01 0 0 0 8 .2Z"/></svg><span class="control-tooltip" role="tooltip" aria-hidden="true">View source on GitHub</span></a>`
+    : "";
+  const iconActions = `<div class="discover-icon-actions">${xShareAction}${sourceAction}</div>`;
+  const matchedTerms = discoverMatchMap.get(plugin.id) || [];
+  const matchReason = matchedTerms.length
+    ? `<div class="discover-match-reason"><span>Matches</span>${matchedTerms.map((term) => `<code>${escapeHtml(term)}</code>`).join("")}</div>`
+    : "";
+  const ageMeta = listingAgeLabel(plugin);
+
+  discoverStage.innerHTML = `
+    <article class="discover-card" data-card-plugin="${escapeHtml(plugin.id)}" style="--card-accent:${accentColor(plugin.accent)}">
+      ${preview}
+      <div class="discover-info">
+        <div class="discover-eyebrow-row">
+          <span class="discover-category">${escapeHtml(plugin.category || "Plugin")}</span>
+          ${socialCluster}
+        </div>
+        <h3 class="discover-title"><a href="${escapeHtml(detailHref)}">${escapeHtml(plugin.name)}</a></h3>
+        <p class="discover-author">${escapeHtml(plugin.author ? `by @${plugin.author}` : "")}${plugin.kind ? ` · ${escapeHtml(plugin.kind)}` : ""}${ageMeta ? ` · ${escapeHtml(ageMeta)}` : ""}</p>
+        ${matchReason}
+        <p class="discover-desc">${escapeHtml(plugin.description || "")}</p>
+        ${cardStates}
+        <div class="discover-meta-row">
+          ${tags ? `<div class="discover-tags">${tags}</div>` : ""}
+          ${engagementHtml ? `<div class="discover-engagement">${engagementHtml}</div>` : ""}
+        </div>
+        <div class="discover-actions">
+          <a class="button market-primary" href="${escapeHtml(detailHref)}">Open plugin →</a>
+          <button class="button market-secondary discover-save-btn${isSaved ? " is-saved" : ""}" type="button" data-discover-save="${escapeHtml(plugin.id)}" aria-pressed="${isSaved}">${isSaved ? "Saved" : "+ Save"}</button>
+          ${copyAction}
+          ${iconActions}
+        </div>
+      </div>
+    </article>`;
+
+  bindCardActions(discoverStage);
+  discoverStage.querySelector("[data-discover-zoom]")?.addEventListener("click", (event) => {
+    openDiscoverLightbox(event.currentTarget.dataset.discoverZoom, `${plugin.name} desktop preview`);
+  });
+  discoverStage.querySelector("[data-discover-save]")?.addEventListener("click", () => {
+    const nowSaved = toggleSavedPlugin(plugin.id);
+    showToast(nowSaved ? `Saved ${plugin.name}.` : `Removed ${plugin.name} from saved.`);
+    renderDiscoverView({ focusTarget: "save" });
+  });
+
+  if (focusTarget === "save" || hadSaveFocus) {
+    (discoverStage.querySelector("[data-discover-save]") || discoverSavedTab)?.focus({ preventScroll: true });
+  } else if (focusTarget === "title") {
+    discoverStage.querySelector(".discover-title a")?.focus({ preventScroll: true });
+  } else if (hadExampleFocus) {
+    discoverAskInput?.focus({ preventScroll: true });
+  }
+
+  const upcomingCount = Math.min(5, Math.max(0, total - 1));
+  const upcoming = [];
+  for (let offset = 1; offset <= upcomingCount; offset += 1) {
+    const idx = (state.discoverIndex + offset) % total;
+    upcoming.push({ idx, item: pool[idx] });
+  }
+  discoverStrip.innerHTML = upcoming.length
+    ? upcoming.map(({ idx, item }) => {
+        const thumb = item.previewThumbnail || item.previewImage || "";
+        const media = thumb
+          ? `<img src="${escapeHtml(thumb)}" alt="" loading="lazy" decoding="async">`
+          : `<span class="discover-mini-mark" aria-hidden="true">${escapeHtml(item.initials || item.name?.slice(0, 2) || "OP")}</span>`;
+        return `<button class="discover-mini" type="button" data-discover-jump="${idx}">
+          <span class="discover-mini-media">${media}</span>
+          <span class="discover-mini-name">${escapeHtml(item.name)}</span>
+          <span class="discover-mini-author">${escapeHtml(item.author ? `@${item.author}` : item.category || "")}</span>
+        </button>`;
+      }).join("")
+    : `<div class="discover-strip-empty">${state.discoverSavedOnly ? "Save more plugins while browsing to compare them here." : "No additional plugins in this view."}</div>`;
+}
+
 function pageSize() {
   return splitView() ? splitViewPageSize(splitGrid.clientWidth, { rows: splitViewRows }) : pluginsPerPage;
 }
 
-function render({ historyMode = "replace", announce = false } = {}) {
+function cancelPageBatchRender() {
+  if (!pageRenderFrame) return;
+  window.cancelAnimationFrame(pageRenderFrame);
+  pageRenderFrame = 0;
+}
+
+function renderCardGridChunked(plugins) {
+  cancelPageBatchRender();
+  const initialBatchSize = 12;
+  if (plugins.length <= initialBatchSize || window.scrollY > 360) {
+    grid.innerHTML = plugins.map((plugin) => pluginCard(plugin, { showNew: true, previewBack: cardPreviewBack(plugin) })).join("");
+    bindCardActions(grid);
+    setupPreviewFlip(grid);
+    return;
+  }
+  grid.innerHTML = plugins.slice(0, initialBatchSize)
+    .map((plugin) => pluginCard(plugin, { showNew: true, previewBack: cardPreviewBack(plugin) }))
+    .join("");
+  bindCardActions(grid);
+  setupPreviewFlip(grid);
+  let rendered = initialBatchSize;
+  const appendNext = () => {
+    pageRenderFrame = 0;
+    const end = Math.min(plugins.length, rendered + initialBatchSize);
+    const fragment = document.createElement("template");
+    fragment.innerHTML = plugins.slice(rendered, end)
+      .map((plugin) => pluginCard(plugin, { showNew: true, previewBack: cardPreviewBack(plugin) }))
+      .join("");
+    bindCardActions(fragment.content);
+    grid.append(fragment.content);
+    rendered = end;
+    if (rendered < plugins.length) {
+      pageRenderFrame = window.requestAnimationFrame(appendNext);
+    }
+  };
+  pageRenderFrame = window.requestAnimationFrame(appendNext);
+}
+
+function showAllStateKey() {
+  return JSON.stringify([state.source, state.category, state.sort, state.compat, state.query, state.terms]);
+}
+
+function render({
+  historyMode = "replace",
+  announce = false,
+  preserveShowAllRange = false,
+  ensurePluginId = "",
+} = {}) {
+  hasRenderedCatalog = true;
   cancelViewScroll();
+  cancelPageBatchRender();
   if (splitView()) state.showAll = false;
   const visible = filteredPlugins();
   const pageState = paginationState(visible.length, state.page, pageSize());
@@ -1550,7 +2331,7 @@ function render({ historyMode = "replace", announce = false } = {}) {
     : visible.slice(pageState.start, pageState.end);
   const categoryPlugins = sourcePlugins().filter((plugin) => matchesCatalogFilter(plugin));
   const hasSearch = state.terms.length > 0 || Boolean(state.query.trim());
-  const hasResultFilter = hasSearch || verificationFilters.has(state.sort);
+  const hasResultFilter = hasSearch || verificationFilters.has(state.sort) || (state.source === "community" && state.compat === "ready");
   const authorTerm = state.terms.find((term) => term.type === "author");
   catalogTitle.textContent = authorTerm ? `plugins by @${authorTerm.value}` : "browse all plugins";
   count.textContent = hasResultFilter
@@ -1564,21 +2345,132 @@ function render({ historyMode = "replace", announce = false } = {}) {
   countLabel.textContent = state.category === "all"
     ? (state.source === "builtin" ? "built-in plugins" : "community plugins")
     : `${state.source === "builtin" ? "built-in plugins" : "plugins"} in ${catalogFilterLabel(state.category)}`;
+  if (discoverView()) {
+    grid.innerHTML = "";
+    showAllVisible = [];
+    showAllRendered = 0;
+    showAllQueryKey = "";
+    if (loadSentinel) loadSentinel.hidden = true;
+    catalogTitle.textContent = "discover plugins";
+    const pool = discoverPool();
+    count.textContent = String(pool.length);
+    countLabel.textContent = state.discoverCompatOnly ? "compatible plugins to explore" : "community plugins to explore";
+    pluginAuthors.hidden = true;
+    grid.hidden = true;
+    splitRoot.hidden = true;
+    empty.hidden = true;
+    if (intentFallback) intentFallback.hidden = true;
+    if (discoverRoot) {
+      discoverRoot.hidden = false;
+      renderDiscoverView();
+    }
+    renderPagination(0, pageState);
+    placeViewDock();
+    updateUrl(historyMode);
+    if (announce) catalogResultStatus.textContent = `Discover view: ${pool.length} plugin${pool.length === 1 ? "" : "s"} available.`;
+    return;
+  }
+  if (discoverRoot) discoverRoot.hidden = true;
   if (splitView()) {
     grid.innerHTML = "";
-    renderSplitView(pagePlugins);
-  } else {
-    grid.innerHTML = pagePlugins.map((plugin) => pluginCard(plugin, { showNew: true, previewBack: cardPreviewBack(plugin) })).join("");
+    showAllVisible = [];
+    showAllRendered = 0;
+    showAllQueryKey = "";
+    if (loadSentinel) loadSentinel.hidden = true;
+    renderSplitView(pagePlugins, visible.length);
+  } else if (state.showAll) {
+    const nextKey = showAllStateKey();
+    const keepRange = (preserveShowAllRange || showAllQueryKey === nextKey) && showAllRendered > 0;
+    let initialCount = keepRange
+      ? Math.min(visible.length, Math.max(showAllBatchSize, showAllRendered))
+      : Math.min(showAllBatchSize, visible.length);
+    if (ensurePluginId) {
+      const ensuredIndex = visible.findIndex((plugin) => plugin.id === ensurePluginId);
+      if (ensuredIndex >= initialCount) {
+        initialCount = Math.min(visible.length, ensuredIndex + 1);
+      }
+    }
+    showAllQueryKey = nextKey;
+    showAllVisible = visible;
+    const initialBatch = visible.slice(0, initialCount);
+    grid.innerHTML = initialBatch
+      .map((plugin) => pluginCard(plugin, { showNew: true, previewBack: cardPreviewBack(plugin) }))
+      .join("");
+    showAllRendered = initialCount;
     bindCardActions(grid);
     setupPreviewFlip(grid);
+    if (loadSentinel) loadSentinel.hidden = showAllRendered >= showAllVisible.length;
+  } else {
+    showAllVisible = [];
+    showAllRendered = 0;
+    showAllQueryKey = "";
+    if (loadSentinel) loadSentinel.hidden = true;
+    renderCardGridChunked(pagePlugins);
   }
   grid.hidden = visible.length === 0 || splitView();
   splitRoot.hidden = visible.length === 0 || !splitView();
-  empty.hidden = visible.length !== 0;
+  let showingIntentFallback = false;
+  if (visible.length === 0 && state.source === "community" && intentFallback && intentFallbackGrid) {
+    const draftTerms = parseSearchDraft(state.query);
+    const allTerms = [...state.terms, ...draftTerms];
+    const rawPhrase = allTerms
+      .filter((term) => term.type === "text" || term.type === "fulltext")
+      .map((term) => term.value)
+      .filter(Boolean)
+      .join(" ");
+    const constraintTerms = allTerms.filter((term) => term.type !== "text" && term.type !== "fulltext");
+    if (isNaturalLanguageQuery(rawPhrase)) {
+      const allowedIds = new Set(
+        searchScopePlugins()
+          .filter((plugin) => (
+            !constraintTerms.length
+            || matchesSearchSelection(pluginSearchContext(plugin), { terms: constraintTerms, draftTerms: [] })
+          ))
+          .map((plugin) => plugin.id),
+      );
+      const smartMatches = allowedIds.size
+        ? rankPluginsByIntent(rawPhrase, getIntentIndex(), {
+            compatOnly: state.compat === "ready",
+            filter: (plugin) => allowedIds.has(plugin.id),
+            limit: 12,
+          })
+        : [];
+      if (smartMatches.length) {
+        showingIntentFallback = true;
+        intentFallback.hidden = false;
+        intentFallbackSummary.textContent = `No exact phrase match — showing ${smartMatches.length} closest plugins for your description.`;
+        intentFallbackGrid.innerHTML = smartMatches
+          .map(({ plugin }) => pluginCard(plugin, { showNew: true, previewBack: cardPreviewBack(plugin) }))
+          .join("");
+        bindCardActions(intentFallbackGrid);
+        setupPreviewFlip(intentFallbackGrid);
+      }
+    }
+  }
+  if (intentFallback && !showingIntentFallback) {
+    intentFallback.hidden = true;
+    intentFallbackGrid.innerHTML = "";
+  }
+  empty.hidden = visible.length !== 0 || showingIntentFallback;
   renderPagination(visible.length, pageState);
   placeViewDock();
   updateUrl(historyMode);
   if (announce) catalogResultStatus.textContent = catalogResultMessage(visible.length, pageState);
+}
+
+function renderCompatFilter() {
+  if (!compatFilterButton) return;
+  const readyCount = state.plugins.filter((plugin) => (
+    (plugin.sourceType || "community") === "community" && plugin.omarchyCompat?.status === "ready"
+  )).length;
+  const visible = state.source === "community" && readyCount > 0;
+  compatFilterButton.hidden = !visible;
+  if (!visible) return;
+  const active = state.compat === "ready";
+  compatFilterButton.classList.toggle("active", active);
+  compatFilterButton.setAttribute("aria-pressed", String(active));
+  compatFilterButton.setAttribute("aria-label", `Show only plugins compatible with current Omarchy (${readyCount} community plugins)`);
+  compatFilterButton.innerHTML = `<span class="compat-check" aria-hidden="true"></span><span>Compatible only</span><span>${readyCount}</span>`;
 }
 
 function renderSourceFilters() {
@@ -1610,6 +2502,7 @@ function renderSourceFilters() {
         state.terms = state.terms.filter((term) => term.type !== "author");
         state.query = authorFreeDraft;
         search.value = state.query;
+        state.compat = "all";
       }
       state.category = "all";
       state.sort = sourceDefaultSort();
@@ -1628,6 +2521,8 @@ function renderSourceFilters() {
       }
     });
   });
+
+  renderCompatFilter();
 }
 
 function renderSortOptions() {
@@ -1639,25 +2534,69 @@ function renderSortOptions() {
   sort.value = state.sort;
 }
 
-function renderCategories() {
+function categoryScopePlugins() {
   const plugins = sourcePlugins();
+  if (state.source !== "community" || state.compat !== "ready") return plugins;
+  return plugins.filter((plugin) => matchesOmarchyCompat(plugin, state.compat));
+}
+
+async function computeCategoryFiltersAsync(plugins, yieldFrame) {
+  const expectedSource = state.source;
+  const expectedCompat = state.compat;
+  const expectedPlugins = state.plugins;
+  if (
+    categoryCountsCache.source === expectedSource
+    && categoryCountsCache.compat === expectedCompat
+    && categoryCountsCache.plugins === expectedPlugins
+  ) {
+    return categoryCountsCache.filters;
+  }
   const categoryTotals = catalogCategoryTotals(plugins);
+  const tagCounts = new Map(taxonomyFilterTags.map((tag) => [tag, 0]));
+  const taxonomyCounts = taxonomyCatalogFilters.map(() => 0);
+  const chunkSize = 1500;
+  for (let i = 0; i < plugins.length; i += 1) {
+    const plugin = plugins[i];
+    const tags = plugin.tags;
+    if (Array.isArray(tags)) {
+      for (let t = 0; t < tags.length; t += 1) {
+        const tag = tags[t];
+        if (tagCounts.has(tag)) tagCounts.set(tag, tagCounts.get(tag) + 1);
+      }
+    }
+    for (let f = 0; f < taxonomyCatalogFilters.length; f += 1) {
+      if (taxonomyCatalogFilters[f][1](plugin)) taxonomyCounts[f] += 1;
+    }
+    if (yieldFrame && i > 0 && i % chunkSize === 0) {
+      await yieldFrame();
+      if (
+        state.source !== expectedSource
+        || state.compat !== expectedCompat
+        || state.plugins !== expectedPlugins
+      ) return null;
+    }
+  }
+  if (
+    state.source !== expectedSource
+    || state.compat !== expectedCompat
+    || state.plugins !== expectedPlugins
+  ) return null;
   const categoryFilters = [...categoryTotals.entries()]
     .filter(([value]) => !taxonomyCatalogFilterNames.has(value))
-    .sort(([a], [b]) => a.localeCompare(b))
+    .sort(([a], [b]) => textCollator.compare(a, b))
     .map(([value, total]) => ({ value, label: value, total }));
   const tagFilters = taxonomyFilterTags
     .map((tag) => ({
       value: `tag:${tag}`,
       label: displayTaxonomyTag(tag),
-      total: plugins.filter((plugin) => (plugin.tags || []).includes(tag)).length,
+      total: tagCounts.get(tag) || 0,
     }))
     .filter(({ total }) => total > 0);
   const taxonomyFilters = taxonomyCatalogFilters
-    .map(([value, matches]) => ({
+    .map(([value], index) => ({
       value,
       label: value,
-      total: plugins.filter(matches).length,
+      total: taxonomyCounts[index],
     }))
     .filter(({ total }) => total > 0);
   const filters = [
@@ -1666,6 +2605,65 @@ function renderCategories() {
     ...tagFilters,
     ...taxonomyFilters,
   ];
+  categoryCountsCache = { source: expectedSource, compat: expectedCompat, plugins: expectedPlugins, filters };
+  return filters;
+}
+
+function computeCategoryFilters(plugins) {
+  if (
+    categoryCountsCache.source === state.source
+    && categoryCountsCache.compat === state.compat
+    && categoryCountsCache.plugins === state.plugins
+  ) {
+    return categoryCountsCache.filters;
+  }
+  const categoryTotals = catalogCategoryTotals(plugins);
+  const tagCounts = new Map(taxonomyFilterTags.map((tag) => [tag, 0]));
+  const taxonomyCounts = taxonomyCatalogFilters.map(() => 0);
+  for (let i = 0; i < plugins.length; i += 1) {
+    const plugin = plugins[i];
+    const tags = plugin.tags;
+    if (Array.isArray(tags)) {
+      for (let t = 0; t < tags.length; t += 1) {
+        const tag = tags[t];
+        if (tagCounts.has(tag)) tagCounts.set(tag, tagCounts.get(tag) + 1);
+      }
+    }
+    for (let f = 0; f < taxonomyCatalogFilters.length; f += 1) {
+      if (taxonomyCatalogFilters[f][1](plugin)) taxonomyCounts[f] += 1;
+    }
+  }
+  const categoryFilters = [...categoryTotals.entries()]
+    .filter(([value]) => !taxonomyCatalogFilterNames.has(value))
+    .sort(([a], [b]) => textCollator.compare(a, b))
+    .map(([value, total]) => ({ value, label: value, total }));
+  const tagFilters = taxonomyFilterTags
+    .map((tag) => ({
+      value: `tag:${tag}`,
+      label: displayTaxonomyTag(tag),
+      total: tagCounts.get(tag) || 0,
+    }))
+    .filter(({ total }) => total > 0);
+  const taxonomyFilters = taxonomyCatalogFilters
+    .map(([value], index) => ({
+      value,
+      label: value,
+      total: taxonomyCounts[index],
+    }))
+    .filter(({ total }) => total > 0);
+  const filters = [
+    { value: "all", label: allCategoryLabel(), total: plugins.length },
+    ...categoryFilters,
+    ...tagFilters,
+    ...taxonomyFilters,
+  ];
+  categoryCountsCache = { source: state.source, compat: state.compat, plugins: state.plugins, filters };
+  return filters;
+}
+
+function renderCategories() {
+  const plugins = categoryScopePlugins();
+  const filters = computeCategoryFilters(plugins);
 
   categoriesRoot.innerHTML = filters.map(({ value, label, total }) => `
     <button class="category-button${state.category === value ? " active" : ""}" type="button" data-category="${escapeHtml(value)}" aria-pressed="${state.category === value}">
@@ -1685,11 +2683,13 @@ function renderCategories() {
 function resetFilters() {
   state.terms = [];
   state.query = "";
+  state.compat = "all";
   state.category = "all";
   state.page = 1;
   search.value = "";
   closeSearchSuggestions();
   renderSearchTerms();
+  renderCompatFilter();
   if (verificationFilters.has(state.sort)) {
     state.sort = sourceDefaultSort();
     renderSortOptions();
@@ -1698,14 +2698,19 @@ function resetFilters() {
   render({ announce: true });
 }
 
-function updateUrl(historyMode = "replace") {
+function updateUrl(historyMode = "replace", hash = location.hash) {
   const params = new URLSearchParams();
-  if (state.source === "builtin") params.set("source", "builtin");
-  appendSearchState(params, { terms: state.terms, draft: state.query });
-  if (state.category !== "all") params.set("category", state.category);
-  if (state.sort !== sourceDefaultSort()) params.set("sort", state.sort);
-  appendCatalogViewState(params, { showAll: state.showAll, page: state.page });
-  const next = `${location.pathname}${params.size ? `?${params}` : ""}${location.hash}`;
+  if (discoverView()) {
+    params.set("view", "discover");
+  } else {
+    if (state.source === "builtin") params.set("source", "builtin");
+    if (state.source === "community" && state.compat === "ready") params.set("compat", "ready");
+    appendSearchState(params, { terms: state.terms, draft: state.query });
+    if (state.category !== "all") params.set("category", state.category);
+    if (state.sort !== sourceDefaultSort()) params.set("sort", state.sort);
+    appendCatalogViewState(params, { showAll: state.showAll, page: state.page });
+  }
+  const next = `${location.pathname}${params.size ? `?${params}` : ""}${hash}`;
   if (historyMode === "none" || next === `${location.pathname}${location.search}${location.hash}`) return;
   history[historyMode === "push" ? "pushState" : "replaceState"](null, "", next);
 }
@@ -1713,6 +2718,10 @@ function updateUrl(historyMode = "replace") {
 function restoreUrl() {
   const params = new URLSearchParams(location.search);
   state.source = params.get("source") === "builtin" ? "builtin" : "community";
+  const hasCompatReady = state.plugins.some((plugin) => (
+    (plugin.sourceType || "community") === "community" && plugin.omarchyCompat?.status === "ready"
+  ));
+  state.compat = state.source === "community" && hasCompatReady && params.get("compat") === "ready" ? "ready" : "all";
   const restoredSearch = readSearchState(params);
   state.terms = state.source === "builtin"
     ? restoredSearch.terms.filter((term) => term.type !== "author")
@@ -1763,104 +2772,170 @@ function runVisibleAnimation(element, draw, framesPerSecond = 60) {
   document.addEventListener("visibilitychange", sync);
 }
 
-function setupHeroRay() {
-  const frame = document.querySelector(".market-hero-ray");
-  const canvas = frame?.querySelector("canvas");
-  const label = frame?.querySelector(".market-hero-ray-label");
-  if (!frame || !canvas || !label) return;
+function renderHeroStats() {
+  const community = state.plugins.filter((plugin) => (plugin.sourceType || "community") === "community");
+  if (!community.length) return;
+  const countText = community.length.toLocaleString("en-US");
+  if (heroBrowseLabel) {
+    heroBrowseLabel.textContent = `Browse ${countText} ${community.length === 1 ? "plugin" : "plugins"}`;
+  }
+  const authorCount = catalogAuthorCount(community);
+  if (heroAuthorStat && heroAuthorSep && authorCount > 0) {
+    heroAuthorStat.innerHTML = `<strong>${escapeHtml(authorCount.toLocaleString("en-US"))}</strong> ${authorCount === 1 ? "author" : "authors"}`;
+    heroAuthorStat.hidden = false;
+    heroAuthorSep.hidden = false;
+  }
+}
 
+function setupHeroHeader() {
+  const hero = document.querySelector(".market-hero");
+  const sync = () => {
+    document.body.classList.toggle("is-scrolled", window.scrollY > 12);
+    document.body.classList.toggle("is-past-hero", Boolean(hero && hero.getBoundingClientRect().bottom <= 48));
+  };
+  sync();
+  window.addEventListener("scroll", sync, { passive: true });
+  window.addEventListener("resize", sync, { passive: true });
+}
+
+function setupHeroGrid() {
+  const hero = document.querySelector(".market-hero");
+  const canvas = hero?.querySelector(".market-hero-bg-canvas");
+  if (!hero || !canvas) return;
   const context = canvas.getContext("2d");
   if (!context) return;
 
-  const base = {
-    AMP: 4, WIND: 35, VS: 7, VO: 13, QA: 2, QF: 3, SP: 35, TH: 9,
-    ORB: 40, YS: 35, PD: 9, PSP: 2, WV: 9, WSP: 2, DOF: 4,
-    RF: 9, DPH: 2, CX: 200, CY: 0, DENS: 235,
-  };
-  const presets = [
-    { name: "ORIGINAL", zoom: 1.08, offsetY: -45, values: {} },
-    { name: "COCOON", zoom: 1.04, offsetY: -105, values: { WIND: 14.5, AMP: 2.6, TH: 14.2, SP: 70, ORB: 22, YS: 52, RF: 4.2, DENS: 150 } },
-    { name: "STORM", zoom: .92, values: { PD: 2.4, PSP: 4.2, WV: 2.8, RF: 19, DPH: -3.4, WIND: 48, DENS: 110 } },
-    { name: "RAY", zoom: 1.18, values: { AMP: 8.69, WIND: 38.26, VS: 16.38, VO: 11.75, QA: 1.65, QF: 3.47, SP: 38.62, TH: 9.63, ORB: 47.63, YS: 7.34, PD: 10.77, PSP: 2.73, WV: 7.21, WSP: 3.79, DOF: 5.98, RF: 3.04, DPH: 3.18, CX: 201, CY: 161 } },
-    { name: "BIRD", zoom: 1.08, values: { AMP: 9.07, WIND: 73.68, VS: 15.45, VO: 25.38, QA: 4.98, QF: 5.32, SP: 44.61, TH: 9.37, ORB: 16.84, YS: 21.85, PD: 12.64, PSP: 3.52, WV: 10.31, WSP: 2, DOF: 3.3, RF: 10.2, DPH: 2.76, CX: 200, CY: -261 } },
-    { name: "WING", zoom: 1.18, values: { AMP: 7.18, WIND: 47.39, VS: 16.24, VO: 28.23, QA: 3.58, QF: 5.84, SP: 38.57, TH: 12.2, ORB: 25.09, YS: 10.8, PD: 15.4, PSP: 3.23, WV: 12.94, WSP: 1.19, DOF: 8.59, RF: 10.94, DPH: .79, CX: 205, CY: -5 } },
-  ].map((preset) => ({ ...preset, values: { ...base, ...preset.values } }));
-
-  const pointCount = 3600;
-  const sourcePointCount = 6000;
-  const sourceIndices = new Float32Array(pointCount);
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const pitch = 18;
+  const square = 10;
   let width = 0;
   let height = 0;
-  let presetIndex = 3;
-  let animationStartedAt = performance.now();
-  let accent = "#ff5a36";
-  let text = "#d7d7d9";
+  let cells = [];
+  let accentColorValue = "#82fb9c";
+  let sparkColorValue = "#ddf7ff";
+  let isLight = false;
+  let pointerX = -9999;
+  let pointerY = -9999;
+  let pointerActive = false;
+  let lastSparkAt = 0;
+  const startedAt = performance.now();
 
-  for (let index = 0; index < pointCount; index += 1) {
-    sourceIndices[index] = index * (sourcePointCount / pointCount);
-  }
+  const hash2 = (x, y) => {
+    const n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
+    return n - Math.floor(n);
+  };
 
   const updateColors = () => {
     const styles = getComputedStyle(document.documentElement);
-    accent = styles.getPropertyValue("--accent").trim() || accent;
-    text = styles.getPropertyValue("--text").trim() || text;
+    isLight = styles.colorScheme === "light";
+    accentColorValue = styles.getPropertyValue("--accent").trim() || accentColorValue;
+    sparkColorValue = styles.getPropertyValue(isLight ? "--text" : "--heading").trim() || sparkColorValue;
   };
 
-  const resize = () => {
-    const bounds = frame.getBoundingClientRect();
+  const rebuild = () => {
+    const bounds = hero.getBoundingClientRect();
+    if (bounds.width < 10 || bounds.height < 10) return;
     const density = Math.min(window.devicePixelRatio || 1, 2);
-    width = Math.max(1, bounds.width);
-    height = Math.max(1, bounds.height);
+    width = Math.ceil(bounds.width);
+    height = Math.ceil(bounds.height);
     canvas.width = Math.round(width * density);
     canvas.height = Math.round(height * density);
     context.setTransform(density, 0, 0, density, 0, 0);
+
+    const cols = Math.ceil(width / pitch);
+    const rows = Math.ceil(height / pitch);
+    const nextCells = [];
+    for (let row = 0; row < rows; row += 1) {
+      const ny = (row + 0.5) / Math.max(1, rows);
+      for (let col = 0; col < cols; col += 1) {
+        const nx = (col + 0.5) / Math.max(1, cols);
+        // Keep a wide clean open stage in the center for wordmark, copy, and buttons
+        const cx = (nx - 0.5) / 0.36;
+        const cy = (ny - 0.48) / 0.44;
+        const centerDist = Math.hypot(cx, cy);
+        if (centerDist < 0.96) continue;
+
+        const edgeX = Math.abs(nx - 0.5) * 2;
+        const bottomWeight = Math.pow(ny, 1.8) * 0.78;
+        const topWeight = Math.pow(1 - ny, 2.0) * 0.46;
+        const cornerScore = edgeX * 0.42 + bottomWeight * edgeX + topWeight * edgeX;
+
+        const noise = hash2(col, row);
+        const cluster = (hash2(Math.floor(col / 3), Math.floor(row / 3)) * 0.45 + noise * 0.55);
+        const threshold = 1.12 - cornerScore * 0.68;
+        if (cluster < threshold) continue;
+
+        const baseAlpha = Math.min(0.36, 0.06 + (cluster - threshold) * 0.56 + bottomWeight * edgeX * 0.16);
+        nextCells.push({
+          x: col * pitch + 2,
+          y: row * pitch + 2,
+          baseAlpha,
+          glow: 0,
+          spark: 0,
+          twinkle: noise > 0.45,
+          phase: noise * Math.PI * 2,
+          speed: 0.65 + hash2(col + 19, row + 7) * 0.85,
+        });
+      }
+    }
+    cells = nextCells;
   };
-
-  new ResizeObserver(() => {
-    resize();
-    if (reducedMotion) window.requestAnimationFrame((now) => draw(now));
-  }).observe(frame);
-
-  updateColors();
-  resize();
 
   const draw = (now) => {
     context.clearRect(0, 0, width, height);
-    const preset = presets[presetIndex];
-    const values = preset.values;
-    const time = (now - animationStartedAt) * .00105;
-    const scale = Math.min(width / 400, height / 400) * preset.zoom;
-    const originX = (width - 400 * scale) / 2;
-    const originY = (height - 400 * scale) / 2;
+    const t = (now - startedAt) * 0.001;
+    const themeScale = isLight ? 0.62 : 1;
 
-    for (let index = pointCount; index--;) {
-      const sourceIndex = sourceIndices[index];
-      const y = sourceIndex / values.DENS;
-      const k = (values.AMP + Math.cos(sourceIndex / values.PD - time * values.PSP))
-        * Math.cos(sourceIndex / values.WIND);
-      const e = y / values.VS - values.VO;
-      const distance = Math.hypot(k, e)
-        + Math.sin(e / values.WV + time / values.WSP) - values.DOF;
-      const q = values.QA * Math.sin(k * values.QF)
-        - y / values.SP * k
-          * (values.TH + k
-            * Math.sin(Math.cos(e) * values.RF - distance * values.DPH + time));
-      const angle = distance - time;
-      const sourceX = q + values.ORB * Math.cos(angle) + values.CX;
-      const sourceY = q * Math.sin(angle) + distance * values.YS + values.CY;
-      const x = originX + sourceX * scale;
-      const pointY = originY + (sourceY + (preset.offsetY || 0)) * scale;
-
-      if (x < 0 || x > width || pointY < 0 || pointY > height) continue;
-      context.globalAlpha = index % 13 === 0 ? .48 : .27;
-      context.fillStyle = index % 19 === 0 ? accent : text;
-      const size = index % 29 === 0 ? 1.3 : .8;
-      context.fillRect(x, pointY, size, size);
+    // Trigger calm, steady telemetry flashes across the side pixel fields
+    if (!reducedMotion && cells.length && now - lastSparkAt >= 220) {
+      const burst = 1 + Math.floor(Math.random() * 2);
+      for (let b = 0; b < burst; b += 1) {
+        const pick = cells[Math.floor(Math.random() * cells.length)];
+        if (pick) pick.spark = 0.78 + Math.random() * 0.22;
+      }
+      lastSparkAt = now;
     }
 
+    for (let index = 0; index < cells.length; index += 1) {
+      const cell = cells[index];
+      let alpha = cell.baseAlpha;
+      if (cell.twinkle && !reducedMotion) {
+        const wave = 0.5 + 0.5 * Math.sin(t * cell.speed + cell.phase);
+        alpha *= 0.45 + wave * 1.25;
+      }
+      if (!reducedMotion) {
+        if (pointerActive) {
+          const d = Math.hypot(cell.x + square * 0.5 - pointerX, cell.y + square * 0.5 - pointerY);
+          if (d < 135) {
+            const hit = Math.pow(1 - d / 135, 1.35) * 0.65;
+            if (hit > cell.glow) cell.glow = hit;
+          }
+        }
+        cell.glow *= 0.92;
+        if (cell.glow < 0.004) cell.glow = 0;
+        cell.spark *= 0.92;
+        if (cell.spark < 0.008) cell.spark = 0;
+        alpha += cell.glow + cell.spark * 0.85;
+      }
+      const hot = !reducedMotion && (cell.spark > 0.58 || cell.glow > 0.48);
+      context.fillStyle = hot ? sparkColorValue : accentColorValue;
+      context.globalAlpha = Math.min(0.95, alpha * themeScale);
+      context.fillRect(cell.x, cell.y, square, square);
+    }
     context.globalAlpha = 1;
   };
+
+  hero.addEventListener("pointermove", (event) => {
+    if (event.pointerType !== "mouse" || reducedMotion) return;
+    const bounds = hero.getBoundingClientRect();
+    pointerX = event.clientX - bounds.left;
+    pointerY = event.clientY - bounds.top;
+    pointerActive = true;
+  });
+
+  hero.addEventListener("pointerleave", () => {
+    pointerActive = false;
+  });
 
   new MutationObserver(() => {
     updateColors();
@@ -1870,36 +2945,569 @@ function setupHeroRay() {
     attributeFilter: ["data-theme"],
   });
 
-  const updatePreset = () => {
-    const preset = presets[presetIndex];
-    label.textContent = `${preset.name} ${String(presetIndex + 1).padStart(2, "0")}/${String(presets.length).padStart(2, "0")}`;
-    frame.setAttribute("aria-label", `Show next parametric animation. Current: ${preset.name.toLowerCase()}`);
+  let resizeTimer = 0;
+  new ResizeObserver(() => {
+    const bounds = hero.getBoundingClientRect();
+    if (Math.ceil(bounds.width) === width && Math.ceil(bounds.height) === height) return;
+    window.clearTimeout(resizeTimer);
+    resizeTimer = window.setTimeout(() => {
+      rebuild();
+      draw(performance.now());
+    }, 80);
+  }).observe(hero);
+
+  updateColors();
+  rebuild();
+  draw(startedAt);
+  if (!reducedMotion) {
+    runVisibleAnimation(hero, draw, 30);
+  }
+}
+
+function setupHeroWordmark() {
+  const frame = document.querySelector(".market-hero-wordmark");
+  const canvas = frame?.querySelector(".market-hero-wordmark-canvas");
+  if (!frame || !canvas) return;
+  const context = canvas.getContext("2d");
+  if (!context) return;
+
+  // Official OMARCHY brand wordmark pixel matrix (81 cols x 19 rows, from omarchy-wordmark.svg)
+  const wordmark = [
+    "                 ###                                                             ",
+    "  #####      ###########      #######    #######    #######    #   #      #   #  ",
+    " #######    #############    ########   ########   ########   ##   ##    ##   ## ",
+    "###   ###  ###   ###   ###  ###   ###  ###   ###  ###   ###  ###   ###  ###   ###",
+    "###   ###  ###   ###   ###  ###   ###  ###   ###  ###   ###  ###   ###  ###   ###",
+    "###   ###  ###   ###   ###  ###   ###  ###   ###  ###   ##   ###   ###  ###   ###",
+    "###   ###  ###   ###   ###  ###   ###  ###   ###  ###   #    ###   ###  ###   ###",
+    "###   ###  ###   ###   ###  ###   ###  ###   ###  ###        ###   ###  ###   ###",
+    "###   ###  ###   ###   ### ########## #########   ###       ########### #########",
+    "###   ###  ###   ###   ### ########## ########    ###      ###########  #########",
+    "###   ###  ###   ###   ###  ###   ###  ###        ###        ###   ###        ###",
+    "###   ###  ###   ###   ###  ###   ### ##########  ###   #    ###   ###   ##   ###",
+    "###   ###  ###   ###   ###  ###   ### ##########  ###   ##   ###   ###  ###   ###",
+    "###   ###  ###   ###   ###  ###   ###  ###   ###  ###   ###  ###   ###  ###   ###",
+    "###   ###  ###   ###   ###  ###   ###  ###   ###  ###   ###  ###   ###  ###   ###",
+    " #######    ##   ###   ##   ###   ##   ###   ###  ########   ###   ##    ####### ",
+    "  #####      #   ###   #    ###   #    ###   ###  #######    ###   #      #####  ",
+    "                                       ###   ##                                  ",
+    "                                       ###   #                                   ",
+  ];
+
+  // Signature omarchy.org wordmark etch effects (random on load & click, or ?etch=<name>)
+  const effects = ["laseretch", "beams", "rain", "decrypt", "scattered", "middleout", "waves", "wipe"];
+  const rows = wordmark.length;
+  const cols = wordmark[0].length;
+  const cells = [];
+  for (let y = 0; y < rows; y += 1) {
+    const line = wordmark[y];
+    for (let x = 0; x < cols; x += 1) {
+      if (line[x] === " ") continue;
+      const hash = Math.abs(Math.sin(x * 12.9898 + y * 78.233) * 43758.5453) % 1;
+      const hash2 = Math.abs(Math.sin(x * 39.3468 + y * 11.135) * 24634.6345) % 1;
+      cells.push({
+        x,
+        y,
+        order: cells.length,
+        hash,
+        scatterX: (hash - 0.5) * cols * 1.15,
+        scatterY: (hash2 - 0.5) * rows * 2.2,
+      });
+    }
+  }
+  const totalCells = cells.length;
+  const cellSize = 12;
+  const logicalWidth = cols * cellSize;
+  const logicalHeight = rows * cellSize;
+
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let accentColorValue = "#9ece6a";
+  let sparkColorValue = "#daecc6";
+  let bandPalette = ["#daecc6", "#bbdd97", "#9ece6a", "#678549", "#39482e"];
+  let isLight = false;
+  let pointerCol = -999;
+  let pointerRow = -999;
+  let pointerActive = false;
+  const startedAt = performance.now();
+
+  let lastEffect = "";
+  const pickEffect = (preferred = "") => {
+    if (preferred && effects.includes(preferred)) {
+      lastEffect = preferred;
+      return preferred;
+    }
+    const pool = effects.filter((name) => name !== lastEffect);
+    const chosen = pool[Math.floor(Math.random() * pool.length)];
+    lastEffect = chosen;
+    return chosen;
+  };
+  const requestedEffect = (() => {
+    try {
+      const value = new URLSearchParams(window.location.search).get("etch") || "";
+      return effects.includes(value) ? value : "";
+    } catch {
+      return "";
+    }
+  })();
+
+  let activeEffect = pickEffect(requestedEffect);
+  let effectStartedAt = reducedMotion ? -99999 : 0;
+  const effectDuration = (name) => {
+    if (name === "laseretch") return 2.1;
+    if (name === "rain" || name === "scattered") return 1.85;
+    if (name === "decrypt" || name === "beams") return 1.75;
+    return 1.55;
   };
 
-  frame.addEventListener("click", () => {
-    presetIndex = (presetIndex + 1) % presets.length;
-    animationStartedAt = performance.now();
-    updatePreset();
-    if (!reducedMotion) {
-      canvas.animate?.([{ opacity: .25 }, { opacity: .84 }], { duration: 220, easing: "ease-out" });
-    } else {
-      draw(animationStartedAt);
+  const parseHexColor = (value) => {
+    const clean = value.trim();
+    const match = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(clean);
+    if (!match) return null;
+    const hex = match[1].length === 3
+      ? match[1].split("").map((ch) => ch + ch).join("")
+      : match[1];
+    return [parseInt(hex.slice(0, 2), 16), parseInt(hex.slice(2, 4), 16), parseInt(hex.slice(4, 6), 16)];
+  };
+
+  const mixRgb = (a, b, ratio) => {
+    const ch = (i) => Math.round(a[i] * (1 - ratio) + b[i] * ratio).toString(16).padStart(2, "0");
+    return `#${ch(0)}${ch(1)}${ch(2)}`;
+  };
+
+  let needsRedraw = true;
+
+  const updateColors = () => {
+    const styles = getComputedStyle(document.documentElement);
+    isLight = styles.colorScheme === "light";
+    accentColorValue = styles.getPropertyValue("--accent").trim() || accentColorValue;
+    const fieldBg = styles.getPropertyValue("--hero-bg").trim() || styles.getPropertyValue("--bg").trim() || "#0e0e14";
+    const accentRgb = parseHexColor(accentColorValue) || [158, 206, 106];
+    const bgRgb = parseHexColor(fieldBg) || (isLight ? [232, 232, 232] : [14, 14, 20]);
+    const peakRgb = isLight ? [0, 0, 0] : [255, 255, 255];
+    // Exact omarchy.org 5-band stepped palette: crest, hover, lit, mid, dim
+    bandPalette = [
+      mixRgb(accentRgb, peakRgb, 0.62),
+      mixRgb(accentRgb, peakRgb, 0.30),
+      accentColorValue,
+      mixRgb(accentRgb, bgRgb, 0.38),
+      mixRgb(accentRgb, bgRgb, 0.70),
+    ];
+    sparkColorValue = bandPalette[0];
+    needsRedraw = true;
+  };
+
+  const resize = () => {
+    const density = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = logicalWidth * density;
+    canvas.height = logicalHeight * density;
+    context.setTransform(density, 0, 0, density, 0, 0);
+    needsRedraw = true;
+  };
+
+  const bandColor = (row) => {
+    if (row <= 4) return bandPalette[0];
+    if (row <= 6) return bandPalette[1];
+    if (row <= 10) return bandPalette[2];
+    if (row <= 13) return bandPalette[3];
+    return bandPalette[4];
+  };
+
+  let lastFill = "";
+  let lastAlpha = 1;
+  const setFill = (color, alpha = 1) => {
+    if (lastFill !== color) {
+      context.fillStyle = color;
+      lastFill = color;
     }
+    if (lastAlpha !== alpha) {
+      context.globalAlpha = alpha;
+      lastAlpha = alpha;
+    }
+  };
+
+  const drawRestCell = (cell, px, py, boost = 0) => {
+    const color = boost > 0.55 ? bandPalette[0] : boost > 0.2 ? bandPalette[1] : bandColor(cell.y);
+    setFill(color, 1);
+    context.fillRect(px, py, cellSize, cellSize);
+  };
+
+  const drawSubpixelLace = (cell, px, py, intensity, t) => {
+    const flicker = Math.floor(t * 9 + cell.hash * 29);
+    for (let sy = 0; sy < 3; sy += 1) {
+      for (let sx = 0; sx < 3; sx += 1) {
+        const bit = ((cell.x * 11 + cell.y * 17 + sx * 5 + sy * 7 + flicker) % 13) / 13;
+        if (intensity > 0.68 && bit < 0.42) continue;
+        if (intensity > 0.36 && bit < 0.18) continue;
+        const isSpark = bit > 0.38;
+        setFill(isSpark ? sparkColorValue : accentColorValue, isSpark ? 0.86 : 0.7);
+        context.fillRect(px + sx * 4 + 1, py + sy * 4 + 1, 2, 2);
+      }
+    }
+  };
+
+  const draw = (now) => {
+    if (!effectStartedAt) effectStartedAt = now;
+    const t = (now - startedAt) * 0.001;
+    const elapsed = (now - effectStartedAt) * 0.001;
+    const duration = effectDuration(activeEffect);
+    const p = reducedMotion ? 1 : Math.max(0, Math.min(1, elapsed / duration));
+    const etching = !reducedMotion && p < 1;
+    const sweepCycle = (t + 2.1) % 11.5;
+    const sweepActive = !reducedMotion && sweepCycle < 4.6;
+
+    if (!etching && !sweepActive && !pointerActive && !needsRedraw) return;
+    context.clearRect(0, 0, logicalWidth, logicalHeight);
+    lastFill = "";
+    lastAlpha = -1;
+
+    if (etching) {
+      needsRedraw = true;
+      if (activeEffect === "laseretch") {
+        const head = p * totalCells;
+        const headCell = cells[Math.min(totalCells - 1, Math.floor(head))];
+        for (let index = 0; index < totalCells; index += 1) {
+          const cell = cells[index];
+          if (index > head) continue;
+          const dist = head - index;
+          const px = cell.x * cellSize;
+          const py = cell.y * cellSize;
+          if (dist < 18) {
+            drawRestCell(cell, px, py, 1 - dist / 18);
+          } else {
+            drawRestCell(cell, px, py, 0);
+          }
+        }
+        // Twin laser diagonal beam + sparks at active carve point
+        if (headCell) {
+          const hx = headCell.x * cellSize + cellSize * 0.5;
+          const hy = headCell.y * cellSize + cellSize * 0.5;
+          context.strokeStyle = sparkColorValue;
+          context.lineWidth = 2;
+          context.globalAlpha = 0.82;
+          lastAlpha = 0.82;
+          context.beginPath();
+          context.moveTo(hx - 44, 0);
+          context.lineTo(hx, hy);
+          context.moveTo(hx + 28, 0);
+          context.lineTo(hx, hy);
+          context.stroke();
+          for (let s = 0; s < 10; s += 1) {
+            const ang = (s * 2.1 + t * 22) % (Math.PI * 2);
+            const rad = 6 + ((s * 17 + Math.floor(t * 60)) % 28);
+            setFill(s % 2 === 0 ? sparkColorValue : accentColorValue, 0.85 * (1 - rad / 36));
+            context.fillRect(hx + Math.cos(ang) * rad, hy + Math.sin(ang) * rad, 3, 3);
+          }
+        }
+        context.globalAlpha = 1;
+        lastAlpha = 1;
+        return;
+      }
+
+      if (activeEffect === "beams") {
+        const beamCol = p * (cols + 10) - 5;
+        const beamRow = p * (rows + 6) - 3;
+        for (let index = 0; index < totalCells; index += 1) {
+          const cell = cells[index];
+          const px = cell.x * cellSize;
+          const py = cell.y * cellSize;
+          const dx = cell.x - beamCol;
+          const dy = cell.y - beamRow;
+          const revealed = dx <= 0 || dy <= 0;
+          if (!revealed) continue;
+          const near = Math.max(
+            Math.abs(dx) < 3.5 ? 1 - Math.abs(dx) / 3.5 : 0,
+            Math.abs(dy) < 2.2 ? 1 - Math.abs(dy) / 2.2 : 0,
+          );
+          drawRestCell(cell, px, py, near);
+        }
+        setFill(sparkColorValue, 0.22);
+        if (beamCol >= 0 && beamCol < cols) context.fillRect(beamCol * cellSize, 0, cellSize * 0.5, logicalHeight);
+        if (beamRow >= 0 && beamRow < rows) context.fillRect(0, beamRow * cellSize, logicalWidth, cellSize * 0.4);
+        context.globalAlpha = 1;
+        lastAlpha = 1;
+        return;
+      }
+
+      if (activeEffect === "rain") {
+        for (let index = 0; index < totalCells; index += 1) {
+          const cell = cells[index];
+          const delay = ((cell.x * 13) % 29) / 29 * 0.36 + (1 - cell.y / rows) * 0.16;
+          const local = Math.max(0, Math.min(1, (p - delay) / 0.48));
+          if (local <= 0) continue;
+          const ease = 1 - Math.pow(1 - local, 2.2);
+          const startY = -rows * 0.7 - cell.hash * 8;
+          const cy = startY + (cell.y - startY) * ease;
+          const px = cell.x * cellSize;
+          const py = cy * cellSize;
+          if (local < 0.92) {
+            setFill(local < 0.35 ? sparkColorValue : accentColorValue, Math.min(0.95, 0.4 + local * 0.6));
+            context.fillRect(px, py, cellSize, cellSize);
+          } else {
+            drawRestCell(cell, cell.x * cellSize, cell.y * cellSize, (1 - local) * 10);
+          }
+        }
+        context.globalAlpha = 1;
+        lastAlpha = 1;
+        return;
+      }
+
+      if (activeEffect === "decrypt") {
+        for (let index = 0; index < totalCells; index += 1) {
+          const cell = cells[index];
+          const lockAt = 0.24 + cell.hash * 0.56 + (cell.x / cols) * 0.18;
+          const px = cell.x * cellSize;
+          const py = cell.y * cellSize;
+          if (p < lockAt) {
+            drawSubpixelLace(cell, px, py, 0.55, t * 2.4);
+          } else {
+            const settle = Math.max(0, 1 - (p - lockAt) / 0.16);
+            drawRestCell(cell, px, py, settle);
+          }
+        }
+        context.globalAlpha = 1;
+        return;
+      }
+
+      if (activeEffect === "scattered") {
+        for (let index = 0; index < totalCells; index += 1) {
+          const cell = cells[index];
+          const delay = cell.hash * 0.25;
+          const local = Math.max(0, Math.min(1, (p - delay) / 0.75));
+          const ease = 1 - Math.pow(1 - local, 3);
+          const cx = cell.x + cell.scatterX * (1 - ease);
+          const cy = cell.y + cell.scatterY * (1 - ease);
+          drawRestCell(cell, cx * cellSize, cy * cellSize, (1 - ease) * 0.75);
+        }
+        context.globalAlpha = 1;
+        return;
+      }
+
+      if (activeEffect === "middleout") {
+        const mid = cols * 0.5;
+        const reach = p * (mid + 8);
+        for (let index = 0; index < totalCells; index += 1) {
+          const cell = cells[index];
+          const d = Math.abs(cell.x - mid);
+          if (d > reach) continue;
+          const edge = Math.max(0, 1 - (reach - d) / 6.5);
+          drawRestCell(cell, cell.x * cellSize, cell.y * cellSize, edge);
+        }
+        context.globalAlpha = 1;
+        return;
+      }
+
+      if (activeEffect === "waves") {
+        const waveFront = p * (cols + 18) - 9;
+        for (let index = 0; index < totalCells; index += 1) {
+          const cell = cells[index];
+          const offset = Math.sin(cell.y * 0.55 + p * 8) * 3.5;
+          const d = waveFront - (cell.x + offset);
+          if (d < 0) continue;
+          const crest = d < 8 ? Math.sin((d / 8) * Math.PI) : 0;
+          drawRestCell(cell, cell.x * cellSize, cell.y * cellSize, crest);
+        }
+        context.globalAlpha = 1;
+        return;
+      }
+
+      // Default: crisp diagonal wipe
+      const diagFront = p * (cols + rows + 10) - 5;
+      for (let index = 0; index < totalCells; index += 1) {
+        const cell = cells[index];
+        const pos = cell.x + cell.y * 0.9;
+        if (pos > diagFront) continue;
+        const edge = Math.max(0, 1 - (diagFront - pos) / 5.5);
+        drawRestCell(cell, cell.x * cellSize, cell.y * cellSize, edge);
+      }
+      context.globalAlpha = 1;
+      return;
+    }
+
+    // Settled state: crisp 5-band OMARCHY wordmark + calm traveling dissolve & interactive mouse shimmer
+    const sweepCol = -9 + (cols + 18) * (sweepCycle / 4.6);
+    const sweepRow = 8.5 + Math.sin(sweepCycle * 1.4) * 3.6;
+
+    for (let index = 0; index < totalCells; index += 1) {
+      const cell = cells[index];
+      const px = cell.x * cellSize;
+      const py = cell.y * cellSize;
+      const organicJitter = Math.sin(cell.x * 0.52 + t * 0.9) * 0.16
+        + Math.cos(cell.y * 0.64 - t * 0.7) * 0.16
+        + (cell.hash - 0.5) * 0.24;
+
+      let dissolve = 0;
+      if (sweepActive) {
+        const d = Math.hypot((cell.x - sweepCol) / 7.2, (cell.y - sweepRow) / 7.4) + organicJitter;
+        if (d < 1.08) dissolve = Math.max(dissolve, 1 - d / 1.08);
+      }
+      if (pointerActive && !reducedMotion) {
+        const d = Math.hypot((cell.x - pointerCol) / 5.8, (cell.y - pointerRow) / 5.8) + organicJitter * 0.6;
+        if (d < 1.15) dissolve = Math.max(dissolve, (1 - d / 1.15) * 1.15);
+      }
+
+      if (dissolve <= 0.18) {
+        drawRestCell(cell, px, py, 0);
+      } else {
+        drawSubpixelLace(cell, px, py, dissolve, t);
+      }
+    }
+    context.globalAlpha = 1;
+    needsRedraw = sweepActive || pointerActive;
+  };
+
+  frame.addEventListener("pointermove", (event) => {
+    if (event.pointerType !== "mouse" || reducedMotion) return;
+    const bounds = canvas.getBoundingClientRect();
+    if (!bounds.width || !bounds.height) return;
+    pointerCol = ((event.clientX - bounds.left) / bounds.width) * cols;
+    pointerRow = ((event.clientY - bounds.top) / bounds.height) * rows;
+    pointerActive = true;
+    needsRedraw = true;
   });
 
-  updatePreset();
+  frame.addEventListener("pointerleave", () => {
+    pointerActive = false;
+    needsRedraw = true;
+  });
+
+  frame.addEventListener("click", () => {
+    if (reducedMotion) return;
+    activeEffect = pickEffect();
+    effectStartedAt = performance.now();
+    needsRedraw = true;
+  });
+
+  new MutationObserver(() => {
+    updateColors();
+    if (reducedMotion) window.requestAnimationFrame((now) => draw(now));
+  }).observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["data-theme"],
+  });
+
+  updateColors();
+  resize();
   if (reducedMotion) {
-    draw(animationStartedAt);
+    draw(startedAt);
   } else {
-    runVisibleAnimation(frame, draw, 30);
+    runVisibleAnimation(frame, draw, 60);
   }
+}
+
+function setupHeroDecrypt() {
+  const heading = document.querySelector(".hero-decrypt-heading");
+  if (!heading) return;
+  if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+
+  const nodes = [
+    heading.querySelector(".hero-decrypt-word"),
+    heading.querySelector(".hero-omarchy-text"),
+    heading.querySelector(".hero-plugins-slot"),
+  ].filter(Boolean);
+  if (!nodes.length) return;
+
+  const segments = nodes.map((el) => ({ el, text: el.textContent || "" }));
+  const totalChars = segments.reduce((sum, seg) => sum + seg.text.length, 0);
+  if (!totalChars) return;
+
+  const upperGlyphs = "ABCDEFGHJKLMNPQRSTUVWXYZ0123456789/#+";
+  const lowerGlyphs = "abcdefghjkmnpqrstuvwxyz0123456789/_-:.";
+  const omarchyLink = heading.querySelector(".hero-omarchy-link");
+  const hero = document.querySelector(".market-hero") || heading;
+
+  let heroVisible = true;
+  let linkActive = false;
+  let rafId = 0;
+
+  if (omarchyLink) {
+    omarchyLink.addEventListener("mouseenter", () => { linkActive = true; restore(); });
+    omarchyLink.addEventListener("mouseleave", () => { linkActive = false; });
+    omarchyLink.addEventListener("focusin", () => { linkActive = true; restore(); });
+    omarchyLink.addEventListener("focusout", () => { linkActive = false; });
+  }
+
+  if ("IntersectionObserver" in window) {
+    new IntersectionObserver((entries) => {
+      heroVisible = entries.some((entry) => entry.isIntersecting);
+      if (!heroVisible) restore();
+    }, { threshold: 0.1 }).observe(hero);
+  }
+
+  function randomGlyph(ch) {
+    if (ch === " ") return " ";
+    const pool = ch >= "A" && ch <= "Z" ? upperGlyphs : lowerGlyphs;
+    return pool[Math.floor(Math.random() * pool.length)];
+  }
+
+  function restore() {
+    if (rafId) {
+      window.cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    for (const seg of segments) {
+      if (seg.el.textContent !== seg.text) seg.el.textContent = seg.text;
+    }
+  }
+
+  function play(mode) {
+    if (document.hidden || !heroVisible || linkActive) return;
+    restore();
+    const duration = mode === "full" ? 1750 : 1500;
+    const waveWidth = 4;
+    const stepMs = 58;
+    const startedAt = performance.now();
+    let lastStep = -stepMs;
+
+    function frame(now) {
+      if (document.hidden || !heroVisible || linkActive) {
+        restore();
+        return;
+      }
+      const elapsed = now - startedAt;
+      if (elapsed >= duration) {
+        restore();
+        return;
+      }
+      if (now - lastStep >= stepMs) {
+        lastStep = now;
+        const progress = elapsed / duration;
+        let offset = 0;
+        for (const seg of segments) {
+          let out = "";
+          for (let i = 0; i < seg.text.length; i += 1) {
+            const globalIdx = offset + i;
+            const ch = seg.text[i];
+            if (mode === "full") {
+              const resolved = progress * (totalChars + 2);
+              out += globalIdx < resolved ? ch : randomGlyph(ch);
+            } else {
+              const head = progress * (totalChars + waveWidth);
+              const inWave = globalIdx <= head && globalIdx > head - waveWidth;
+              out += inWave ? randomGlyph(ch) : ch;
+            }
+          }
+          seg.el.textContent = out;
+          offset += seg.text.length;
+        }
+      }
+      rafId = window.requestAnimationFrame(frame);
+    }
+
+    rafId = window.requestAnimationFrame(frame);
+  }
+
+  play("full");
+  window.setInterval(() => play("sweep"), 15000);
 }
 
 async function init() {
   renderCatalogLoading();
   setupThemeToggle();
   setupCopyButtons();
-  setupHeroRay();
+  setupHeroHeader();
+  setupHeroGrid();
+  setupHeroWordmark();
+  setupHeroDecrypt();
   document.addEventListener("click", () => closeVerificationTooltips());
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") closeVerificationTooltips();
@@ -1916,24 +3524,198 @@ async function init() {
     tile.scrollIntoView({ block: "nearest" });
   });
 
+  let catalogLoaded = false;
+  let earlySearchEdited = false;
+  let wakeHeroQuiet = null;
+  const triggerEarlyCatalogReady = () => {
+    wakeHeroQuiet?.();
+  };
+
+  search.addEventListener("input", () => {
+    state.query = search.value;
+    state.page = 1;
+    updateSearchAffordances();
+    triggerEarlyCatalogReady();
+    if (!catalogLoaded) {
+      earlySearchEdited = true;
+      return;
+    }
+    render();
+    scheduleSearchSuggestions();
+  });
+
   try {
     const catalog = await loadCatalog();
     if (!catalog || !Array.isArray(catalog.plugins)) {
       throw new Error("Catalog response is invalid");
     }
+    const earlySearchDraft = search.value;
     state.plugins = catalog.plugins;
+    catalogLoaded = true;
+    renderHeroStats();
     clearCatalogLoading();
     state.engagementEnabled = Boolean(engagementApiBaseUrl());
     restoreUrl();
+    if (earlySearchEdited) {
+      state.query = earlySearchDraft;
+      search.value = earlySearchDraft;
+    }
     setCatalogView(readCatalogView());
+    if (new URLSearchParams(location.search).get("view") === "discover") {
+      setCatalogView("discover");
+    }
+    document.querySelector("#hero-discover-link")?.addEventListener("click", (event) => {
+      if (event.ctrlKey || event.metaKey || event.shiftKey || event.button !== 0) return;
+      event.preventDefault();
+      wakeHeroQuiet?.();
+      setCatalogView("discover");
+      updateUrl("push", "#catalog");
+      render({ historyMode: "none", announce: true });
+      const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      catalogSection?.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "start" });
+    });
+    discoverLightbox?.addEventListener("click", (event) => {
+      if (event.target === discoverLightbox) discoverLightbox.close();
+    });
+    discoverLightbox?.addEventListener("close", () => {
+      discoverLightbox.replaceChildren();
+    });
     viewMode.querySelectorAll("[data-view]").forEach((button) => {
       button.addEventListener("click", () => {
         if (button.dataset.view === state.view) return;
+        wakeHeroQuiet?.();
         setCatalogView(button.dataset.view);
         state.page = 1;
         splitFocusPending = splitView();
         render({ announce: true });
       });
+    });
+    discoverTopicsRoot?.addEventListener("click", (event) => {
+      const btn = event.target.closest("[data-discover-topic]");
+      if (!btn) return;
+      state.discoverSavedOnly = false;
+      state.discoverQuery = "";
+      state.discoverTopic = btn.dataset.discoverTopic;
+      state.discoverSeed = 0;
+      state.discoverIndex = 0;
+      render();
+    });
+    discoverAskInput?.addEventListener("input", () => {
+      state.discoverSavedOnly = false;
+      state.discoverQuery = discoverAskInput.value;
+      state.discoverSeed = 0;
+      state.discoverIndex = 0;
+      render();
+    });
+    discoverAskClear?.addEventListener("click", () => {
+      state.discoverQuery = "";
+      state.discoverIndex = 0;
+      if (discoverAskInput) {
+        discoverAskInput.value = "";
+        discoverAskInput.focus();
+      }
+      render();
+    });
+    discoverAskExamples?.addEventListener("click", (event) => {
+      const exampleBtn = event.target.closest("[data-discover-example]");
+      if (exampleBtn) {
+        state.discoverSavedOnly = false;
+        state.discoverQuery = exampleBtn.dataset.discoverExample || "";
+        state.discoverCompatOnly = false;
+        state.discoverSeed = 0;
+        state.discoverIndex = 0;
+        render();
+        return;
+      }
+      const refineBtn = event.target.closest("[data-discover-refine]");
+      if (refineBtn) {
+        const term = refineBtn.dataset.discoverRefine || "";
+        if (!term) return;
+        state.discoverSavedOnly = false;
+        state.discoverQuery = `${state.discoverQuery.trim()} ${term}`.trim();
+        state.discoverSeed = 0;
+        state.discoverIndex = 0;
+        render();
+      }
+    });
+    discoverSavedClear?.addEventListener("click", () => {
+      state.savedPlugins.clear();
+      persistSavedPlugins(state.savedPlugins);
+      state.discoverSavedOnly = false;
+      state.discoverIndex = 0;
+      showToast("Cleared saved plugins.");
+      render();
+    });
+    intentOpenDiscover?.addEventListener("click", () => {
+      const rawPhrase = [
+        ...state.terms.filter((term) => term.type === "text" || term.type === "fulltext").map((term) => term.value),
+        state.query.trim(),
+      ].filter(Boolean).join(" ");
+      state.discoverSavedOnly = false;
+      state.discoverQuery = rawPhrase;
+      state.discoverCompatOnly = state.compat === "ready";
+      state.discoverSeed = 0;
+      state.discoverIndex = 0;
+      setCatalogView("discover");
+      render({ announce: true });
+    });
+    discoverCompatBtn?.addEventListener("click", () => {
+      state.discoverCompatOnly = !state.discoverCompatOnly;
+      state.discoverIndex = 0;
+      render();
+    });
+    discoverSavedTab?.addEventListener("click", () => {
+      state.discoverSavedOnly = !state.discoverSavedOnly;
+      state.discoverIndex = 0;
+      render();
+    });
+    discoverPrev?.addEventListener("click", () => {
+      state.discoverIndex -= 1;
+      renderDiscoverView();
+    });
+    discoverNext?.addEventListener("click", () => {
+      state.discoverIndex += 1;
+      renderDiscoverView();
+    });
+    discoverShuffle?.addEventListener("click", () => {
+      state.discoverSavedOnly = false;
+      const nextSeed = ((Date.now() ^ Math.floor(Math.random() * 0x7fffffff)) >>> 0) || 1;
+      state.discoverSeed = nextSeed === state.discoverSeed ? nextSeed + 1 : nextSeed;
+      state.discoverIndex = 0;
+      renderDiscoverView();
+    });
+    discoverStrip?.addEventListener("click", (event) => {
+      const btn = event.target.closest("[data-discover-jump]");
+      if (!btn) return;
+      state.discoverIndex = Number(btn.dataset.discoverJump) || 0;
+      renderDiscoverView({ focusTarget: "title" });
+    });
+    document.addEventListener("keydown", (event) => {
+      if (!discoverView() || event.defaultPrevented || discoverLightbox?.open) return;
+      if (document.querySelector(".theme-picker:not([hidden]), dialog[open]")) return;
+      const active = document.activeElement;
+      if (active && (
+        active.tagName === "INPUT"
+        || active.tagName === "TEXTAREA"
+        || active.tagName === "SELECT"
+        || active.isContentEditable
+        || active.closest(".theme-picker, .market-header, .search-suggestions")
+      )) return;
+      if (event.key === "ArrowRight") {
+        event.preventDefault();
+        state.discoverIndex += 1;
+        renderDiscoverView();
+      } else if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        state.discoverIndex -= 1;
+        renderDiscoverView();
+      } else if (event.key.toLowerCase() === "r" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        discoverShuffle?.click();
+      } else if (event.key.toLowerCase() === "s" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        discoverStage?.querySelector("[data-discover-save]")?.click();
+      }
     });
     splitTopRank.addEventListener("click", () => {
       state.sort = state.sort === "rank" ? sourceDefaultSort() : "rank";
@@ -1973,9 +3755,42 @@ async function init() {
         render({ historyMode: "none" });
       });
     });
+    const yieldFrame = () => new Promise((resolve) => window.requestAnimationFrame(() => resolve()));
+    const waitForHeroQuiet = () => {
+      if (
+        hasRenderedCatalog
+        || state.query.trim()
+        || search.value.trim()
+        || document.activeElement === search
+        || window.scrollY >= 80
+        || location.hash
+        || location.search
+        || window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      ) {
+        return yieldFrame();
+      }
+      return new Promise((resolve) => {
+        let done = false;
+        const heroPrimary = document.querySelector(".market-hero-actions .market-primary");
+        const finish = () => {
+          if (done) return;
+          done = true;
+          wakeHeroQuiet = null;
+          window.clearTimeout(timer);
+          window.removeEventListener("scroll", finish);
+          search?.removeEventListener("focus", finish);
+          heroPrimary?.removeEventListener("click", finish);
+          resolve();
+        };
+        wakeHeroQuiet = finish;
+        const timer = window.setTimeout(finish, 2150);
+        window.addEventListener("scroll", finish, { passive: true, once: true });
+        search?.addEventListener("focus", finish, { once: true });
+        heroPrimary?.addEventListener("click", finish, { once: true });
+      });
+    };
     renderSearchTerms();
     renderRecentlyAdded();
-    renderHiddenGems();
     document.querySelector("#gems-sort-link")?.addEventListener("click", (event) => {
       event.preventDefault();
       state.sort = "installRate";
@@ -1987,10 +3802,29 @@ async function init() {
         block: "start",
       });
     });
+    compatFilterButton?.addEventListener("click", () => {
+      if (state.source !== "community") return;
+      wakeHeroQuiet?.();
+      state.compat = state.compat === "ready" ? "all" : "ready";
+      state.page = 1;
+      renderCompatFilter();
+      renderCategories();
+      render({ announce: true });
+    });
     renderSourceFilters();
     renderSortOptions();
-    renderCategories();
-    render();
+    await waitForHeroQuiet();
+    const counted = await computeCategoryFiltersAsync(categoryScopePlugins(), yieldFrame);
+    if (counted || !hasRenderedCatalog) renderCategories();
+    await yieldFrame();
+    if (!hasRenderedCatalog) {
+      if (search.value !== state.query) {
+        state.query = search.value;
+        updateSearchAffordances();
+      }
+      render();
+    }
+    await yieldFrame();
     if (state.engagementEnabled) {
       loadEngagementStats().then((stats) => {
         state.engagement = { ...stats, ...state.engagementAuthoritative };
@@ -2042,14 +3876,6 @@ async function init() {
     empty.querySelector("h3").textContent = "Catalog unavailable";
     empty.querySelector("p").textContent = "The plugin catalog could not be loaded. Please try again.";
   }
-
-  search.addEventListener("input", () => {
-    state.query = search.value;
-    state.page = 1;
-    updateSearchAffordances();
-    render();
-    scheduleSearchSuggestions();
-  });
 
   search.addEventListener("keydown", (event) => {
     if (event.isComposing) return;
@@ -2127,6 +3953,15 @@ async function init() {
     }
   });
 
+  for (const link of document.querySelectorAll(".market-hero .market-primary, .market-nav a[href='#catalog']")) {
+    link.addEventListener("click", (event) => {
+      // Modifier clicks open the catalog elsewhere and must not move focus in this tab.
+      if (event.ctrlKey || event.metaKey || event.shiftKey || event.button !== 0) return;
+      // Defer until fragment navigation has moved focus to #catalog, then keep the smooth scroll.
+      window.setTimeout(() => search.focus({ preventScroll: true }), 0);
+    });
+  }
+
   searchClear.addEventListener("click", () => clearSearchTerms());
 
   sort.addEventListener("change", () => {
@@ -2163,23 +3998,86 @@ async function init() {
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     grid.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "start" });
   });
-  viewButton.addEventListener("click", () => {
+  const enableShowAll = () => {
     const previousScrollTop = window.scrollY;
+    const wasFirstPage = !state.showAll && state.page === 1;
     state.showAll = true;
     state.page = 1;
     render({ historyMode: "push", announce: true });
+    if (wasFirstPage && showAllRendered < showAllVisible.length) {
+      appendShowAllBatch(showAllBatchSize);
+    }
     const resultLinks = grid.querySelectorAll(".plugin-card-link");
     resultLinks[pluginsPerPage]?.focus({ preventScroll: true });
     restoreViewScroll(previousScrollTop);
+  };
+  viewButton.addEventListener("click", enableShowAll);
+  viewDockPrev?.addEventListener("click", () => {
+    if (!viewDockPrev.disabled) changePage(-1);
+  });
+  viewDockNext?.addEventListener("click", () => {
+    if (!viewDockNext.disabled) changePage(1);
   });
   viewDockButton.addEventListener("click", () => {
-    state.showAll = false;
-    state.page = 1;
-    render({ historyMode: "push", announce: true });
-    focusCatalogResult();
-    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    grid.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "start" });
+    if (state.showAll) {
+      state.showAll = false;
+      state.page = 1;
+      render({ historyMode: "push", announce: true });
+      focusCatalogResult();
+      const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      grid.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "start" });
+      return;
+    }
+    if (lastCatalogTotal > pluginsPerPage) {
+      enableShowAll();
+    }
   });
+  viewDockSearch?.addEventListener("click", () => {
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    catalogSection?.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "start" });
+    window.setTimeout(() => search.focus({ preventScroll: true }), 0);
+  });
+  viewDockTop?.addEventListener("click", () => {
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    catalogSection?.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "start" });
+  });
+  if ("IntersectionObserver" in window) {
+    const catalogObserver = new IntersectionObserver(
+      (entries) => {
+        catalogInView = Boolean(entries[0]?.isIntersecting);
+        syncViewDock();
+      },
+      { threshold: 0, rootMargin: "0px 0px -40px 0px" },
+    );
+    if (catalogSection) catalogObserver.observe(catalogSection);
+
+    const loadObserver = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting && state.showAll && showAllRendered < showAllVisible.length) {
+          appendShowAllBatch(showAllBatchSize);
+        }
+      },
+      { rootMargin: "1400px 0px" },
+    );
+    if (loadSentinel) loadObserver.observe(loadSentinel);
+  } else {
+    catalogInView = true;
+  }
+  let catalogScrollFrame = 0;
+  const scheduleCatalogScrollSync = () => {
+    if (catalogScrollFrame) return;
+    catalogScrollFrame = window.requestAnimationFrame(() => {
+      catalogScrollFrame = 0;
+      if (state.showAll && loadSentinel && !loadSentinel.hidden && showAllRendered < showAllVisible.length) {
+        if (loadSentinel.getBoundingClientRect().top <= window.innerHeight + 1200) {
+          appendShowAllBatch(showAllBatchSize);
+        }
+      }
+      syncViewDock();
+    });
+  };
+  window.addEventListener("scroll", scheduleCatalogScrollSync, { passive: true });
+  window.addEventListener("resize", scheduleCatalogScrollSync, { passive: true });
   window.addEventListener("popstate", () => {
     const active = document.activeElement;
     const controlFocus = catalogControlFocusToken(active);
@@ -2191,6 +4089,7 @@ async function init() {
       || viewDock.contains(active);
     closeSearchSuggestions();
     restoreUrl();
+    setCatalogView(new URLSearchParams(location.search).get("view") === "discover" ? "discover" : readCatalogView());
     renderSearchTerms();
     renderSourceFilters();
     renderSortOptions();

@@ -1,5 +1,6 @@
 import {
   accentColor,
+  compatCheckerUrl,
   copyText,
   currentHashId,
   displayTaxonomyTag,
@@ -13,6 +14,8 @@ import {
   listingCommitComparison,
   loadCatalog,
   pluginHeartButton,
+  pluginOmarchyCompatState,
+  pluginShareIntentUrl,
   pluginVerificationDetailState,
   pluginVersionLabel,
   setupControlTooltips,
@@ -20,8 +23,9 @@ import {
   setupThemeToggle,
   showToast,
   updateEngagementSummary,
-  updatePluginHeart
-} from "./shared.js?v=20261105-05";
+  updatePluginHeart,
+  xMarkIcon
+} from "./shared.js?v=20261202-02";
 import {
   engagementApiBaseUrl,
   hasPluginHeart,
@@ -29,8 +33,8 @@ import {
   recordPluginCopy,
   recordPluginHeart,
   recordPluginView,
-} from "./engagement.js?v=20261105-05";
-import { repositoryPublisher } from "./search.js?v=20261105-05";
+} from "./engagement.js?v=20261202-02";
+import { repositoryPublisher } from "./search.js?v=20261202-02";
 
 function safeGitHubWebUrl(value) {
   try {
@@ -160,7 +164,11 @@ export function detailTemplate(plugin, engagement, {
 } = {}) {
   const securityReportUrl = "https://github.com/omacom/omarchy-plugin-marketplace/security/advisories/new";
   const verificationRequestUrl = "https://github.com/omacom/omarchy-plugin-marketplace/issues/new?template=verify-plugin.yml";
-  const tags = (plugin.tags || []).map((tag) => `<span class="tag">${escapeHtml(displayTaxonomyTag(tag))}</span>`).join("");
+  const tags = (plugin.tags || []).map((tag) => {
+    const label = displayTaxonomyTag(tag);
+    const params = new URLSearchParams({ tag });
+    return `<a class="tag tag-link" href="index.html?${escapeHtml(params.toString())}#catalog" aria-label="${escapeHtml(`Browse plugins tagged ${label}`)}">${escapeHtml(label)}</a>`;
+  }).join("");
   const preview = plugin.previewImage
     ? `<button class="detail-preview" type="button" data-preview-open data-full-src="${escapeHtml(plugin.previewImage)}" aria-label="${escapeHtml(`Open ${plugin.name} preview`)}"><img src="${escapeHtml(plugin.previewImage)}" alt="${escapeHtml(plugin.name)} desktop preview" width="${Number(plugin.previewWidth) || 1600}" height="${Number(plugin.previewHeight) || 900}"></button>`
     : "";
@@ -281,11 +289,22 @@ export function detailTemplate(plugin, engagement, {
   const repositoryRelease = plugin.repositoryRelease?.tag && repositoryReleaseUrl
     ? `<a href="${escapeHtml(repositoryReleaseUrl)}" target="_blank" rel="noreferrer">${escapeHtml(plugin.repositoryRelease.tag)} <span aria-hidden="true">↗</span></a>`
     : "No release tag";
+  const omarchyCompat = pluginOmarchyCompatState(plugin);
+  const inspectCompatUrl = compatCheckerUrl(plugin);
+  const compatNote = omarchyCompat
+    ? (omarchyCompat.status === "needs-fixes" && omarchyCompat.issueSummaries.length
+        ? `${omarchyCompat.issueSummaries.join("; ")} · Static check only, not a security audit.`
+        : "Static QML check passed — not a runtime test or security audit.")
+    : "";
+  const omarchyCompatRow = omarchyCompat
+    ? `<div class="listing-check-row listing-check-compat-row"><dt>Omarchy compatibility</dt><dd><div class="listing-check-compat-head"><span class="listing-check-status ${omarchyCompat.tone}">${escapeHtml(omarchyCompat.detailLabel)}</span>${omarchyCompat.status === "needs-fixes" && inspectCompatUrl ? `<a class="listing-check-action" href="${escapeHtml(inspectCompatUrl)}">Inspect &amp; get AI fix prompt →</a>` : ""}</div><small class="listing-check-detail">${escapeHtml(compatNote)}</small></dd></div>`
+    : "";
   const provenance = !plugin.builtIn && !plugin.placeholder && plugin.listingValidatedCommit
     ? `<section class="listing-checks" aria-labelledby="listing-checks-title">
         <h3 id="listing-checks-title">Listing checks</h3>
         <dl>
           <div class="listing-check-row"><dt>Compatibility</dt><dd><span class="listing-check-status ${check.statusTone}">${check.statusLabel}</span></dd></div>
+          ${omarchyCompatRow}
           <div class="listing-check-row"><dt>Last checked</dt><dd><time datetime="${escapeHtml(plugin.upstreamCheckedAt || "")}">${escapeHtml(formatCheckTime(plugin.upstreamCheckedAt))}</time></dd></div>
           <div class="listing-check-row"><dt>Last known release</dt><dd>${repositoryRelease}</dd></div>
           <div class="listing-check-row"><dt>${check.commitLabel}</dt><dd>${commitLink(check.checkedCommit, `View ${check.commitLabel.toLowerCase()}`)}</dd></div>
@@ -302,16 +321,22 @@ export function detailTemplate(plugin, engagement, {
     ? `<span class="manifest-version"><span>${escapeHtml(versionLabel)}</span></span>`
     : "";
   const verificationBadge = detailVerificationBadge(plugin);
+  const categoryHref = plugin.category
+    ? `index.html?${new URLSearchParams({ category: plugin.category }).toString()}#catalog`
+    : "index.html#catalog";
 
   return `
     <article class="plugin-detail-article" style="--card-accent:${accentColor(plugin.accent)}">
-      <header class="page-header" id="overview"><div class="page-eyebrow">${escapeHtml(plugin.category)}</div>
+      <header class="page-header" id="overview"><a class="page-eyebrow page-eyebrow-link" href="${escapeHtml(categoryHref)}">${escapeHtml(plugin.category)}</a>
         <div class="detail-title"><span class="detail-icon">${escapeHtml(plugin.initials)}</span><h1>${escapeHtml(plugin.name)}</h1></div>
         <div class="page-meta"><span>${escapeHtml(plugin.id)}</span>${manifestVersion}<span>by ${authorLink(plugin)}</span><span class="detail-status-meta"><span class="status ${statusTone(plugin)}"><i class="status-dot" aria-hidden="true"></i>${escapeHtml(pluginStatus)}</span>${verificationBadge}</span></div>
-        ${engagementEnabled ? `<div class="detail-engagement-cluster">
-          ${engagementSummary(plugin, engagement, { detail: true, pending: pendingEngagement })}
-          ${pluginHeartButton(plugin, engagement, { detail: true, hearted, pending: pendingEngagement })}
-        </div>` : ""}
+        <div class="detail-header-actions">
+          ${engagementEnabled ? `<div class="detail-engagement-cluster">
+            ${engagementSummary(plugin, engagement, { detail: true, pending: pendingEngagement })}
+            ${pluginHeartButton(plugin, engagement, { detail: true, hearted, pending: pendingEngagement })}
+          </div>` : ""}
+          <a class="detail-share-x" href="${escapeHtml(pluginShareIntentUrl(plugin))}" target="_blank" rel="noreferrer" aria-label="${escapeHtml(`Share ${plugin.name} on X`)}">${xMarkIcon("x-share-icon")}<span>Share on X</span></a>
+        </div>
       </header>
       <p class="detail-description">${escapeHtml(plugin.description)}</p>${preview}<div class="plugin-tags">${tags}</div>
       <section class="detail-section${isThirdPartyListing ? " detail-section-before-verification" : ""}" id="install"><h2>${plugin.builtIn ? escapeHtml(plugin.officialCommandLabel) : availabilityHeading}</h2>${install}</section>

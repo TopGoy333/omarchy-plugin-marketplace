@@ -77,7 +77,7 @@ Preserve the visual language:
 
 Keep interface copy short and functional. Match nearby capitalization and terminology. Do not translate the English interface unless the maintainer requests it.
 
-The Ko-fi support action uses `https://ko-fi.com/hancore`. Keep it directly before **Browse plugins** in the desktop header. It uses the same dimensions and typography as the other navigation links, an orange status dot, and the established orange hover treatment. Keep **Browse plugins** visually primary; utility links may use the muted text color. Support is a desktop-header action; do not add it to the mobile bottom navigation unless the maintainer requests it.
+The desktop marketplace header (`44 px`) uses `Browse plugins`, `Explore`, `Check plugin` (linking directly to `publish.html#check-plugin`), `Build & Publish →`, and the theme picker. Keep `Build & Publish →` borderless while inside the homepage hero and bordered once scrolled past the hero (and on `explore.html`). All navigation links and the theme toggle use the active theme accent fill (`var(--accent)`) with `var(--accent-contrast)` ink on hover. The Ko-fi support link has been removed from the header by maintainer decision. The default site theme is `hackerman`, and the `OMARCHY` wordmark and favicon follow the active theme colors live across all 26 themes.
 
 External links that open a new tab must use `target="_blank"` and `rel="noreferrer"`. Add an accessible name when the visible label does not fully describe the destination.
 
@@ -164,6 +164,8 @@ Optional source previews may use root `preview.png`, `preview.jpg`, `preview.jpe
 Never commit credentials, GitHub tokens, temporary issue bodies, downloaded audit data, or local screenshots.
 
 Standard-installation approval may reuse an existing valid, non-revoked installer-only maintainer verification for the exact listed snapshot when a fresh scan matches the accepted evidence under the current policy. Preserve the original attestation and baseline; do not create a new review from the installation label. Findings and additional capabilities remain ineligible for this exception.
+
+Static Omarchy QML compatibility (`omarchyCompat`) is computed automatically during `discoveredPlugins()` in `scripts/build-catalog.mjs` via `checkQmlCompatibility` from `site/assets/js/compat-check.js` (and can be populated for existing unchanged catalog entries via `node scripts/build-catalog.mjs --backfill-compat`). It runs without executing plugin code, fails open when files cannot be read or scans are incomplete, never blocks security verification or approval, and must always state clearly that it is a static QML check only — not a runtime test or security audit. UI labels stay version-agnostic (`Compatible`, `Needs update`, and the `Compatible only` filter `?compat=ready`). Lifecycle policy: Phase 1 keeps all plugins visible with `Compatible only` as an opt-in filter and links `Needs update` plugins to `publish.html?repo=...#check-plugin` for 1-click AI fix prompts; Phase 2 (once Omarchy 4.6 stable is widely adopted) switches `Compatible only` to default-on (with opt-out to view all); Phase 3 selectively removes confirmed dead HTTP 404 or abandoned zero-activity listings through `delist-plugins.yml`.
 
 ## Verification commands
 

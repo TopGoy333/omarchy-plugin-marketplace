@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import sharp from "sharp";
 import {
@@ -25,8 +27,10 @@ import {
 } from "../scripts/approve-submission.mjs";
 import {
   assertRecoverableCatalogError,
+  backfillOmarchyCompat,
   CatalogCheckError,
   discoveredPlugins,
+  inspectPluginOmarchyCompat,
   isListedPlugin,
   manifestFieldLimits,
   maximumManifestVersionLength,
@@ -805,27 +809,51 @@ test("chip URL state preserves ordered typed terms and the live draft", () => {
 });
 
 test("catalog all-view controls and URL state cover result boundaries", () => {
-  for (const total of [0, 1, 9]) {
-    assert.deepEqual(catalogViewControls(total, false, 9), {
+  assert.deepEqual(catalogViewControls(0, false, 100), {
+    paginationHidden: true,
+    browseAllHidden: true,
+    dockHidden: true,
+    reserveDockSpace: false,
+  });
+  assert.deepEqual(catalogViewControls(0, true, 100), {
+    paginationHidden: true,
+    browseAllHidden: true,
+    dockHidden: false,
+    reserveDockSpace: true,
+  });
+  for (const total of [1, 100]) {
+    assert.deepEqual(catalogViewControls(total, false, 100, { inCatalog: false }), {
       paginationHidden: true,
       browseAllHidden: true,
       dockHidden: true,
       reserveDockSpace: false,
     });
-    assert.deepEqual(catalogViewControls(total, true, 9), {
+    assert.deepEqual(catalogViewControls(total, false, 100, { inCatalog: true }), {
+      paginationHidden: true,
+      browseAllHidden: true,
+      dockHidden: false,
+      reserveDockSpace: true,
+    });
+    assert.deepEqual(catalogViewControls(total, true, 100, { inCatalog: false }), {
       paginationHidden: true,
       browseAllHidden: true,
       dockHidden: false,
       reserveDockSpace: true,
     });
   }
-  assert.deepEqual(catalogViewControls(10, false, 9), {
+  assert.deepEqual(catalogViewControls(101, false, 100, { inCatalog: false }), {
     paginationHidden: false,
     browseAllHidden: false,
     dockHidden: true,
     reserveDockSpace: false,
   });
-  assert.deepEqual(catalogViewControls(10, true, 9), {
+  assert.deepEqual(catalogViewControls(101, false, 100, { inCatalog: true }), {
+    paginationHidden: false,
+    browseAllHidden: false,
+    dockHidden: false,
+    reserveDockSpace: true,
+  });
+  assert.deepEqual(catalogViewControls(101, true, 100, { inCatalog: false }), {
     paginationHidden: true,
     browseAllHidden: true,
     dockHidden: false,
@@ -1456,50 +1484,53 @@ test("entry modules and their shared dependency use one cache key", async () => 
     files.app.match(/engagement\.js\?v=([^"']+)/)?.[1],
     files.app.match(/search\.js\?v=([^"']+)/)?.[1],
     files.app.match(/taxonomy\.js\?v=([^"']+)/)?.[1],
+    files.app.match(/intent-search\.js\?v=([^"']+)/)?.[1],
     files.pluginJs.match(/shared\.js\?v=([^"']+)/)?.[1],
     files.pluginJs.match(/engagement\.js\?v=([^"']+)/)?.[1],
     files.publishJs.match(/shared\.js\?v=([^"']+)/)?.[1],
+    files.publishJs.match(/compat-check\.js\?v=([^"']+)/)?.[1],
     files.developJs.match(/shared\.js\?v=([^"']+)/)?.[1],
     files.exploreJs.match(/shared\.js\?v=([^"']+)/)?.[1],
     files.exploreSearchJs.match(/search\.js\?v=([^"']+)/)?.[1],
   ];
   assert.ok(keys.every(Boolean));
   assert.equal(new Set(keys).size, 1);
-  assert.equal(keys[0], "20261105-05");
-  assert.equal(files.explore.match(/explore\.js\?v=([^"']+)/)?.[1], "20261112-02");
-  assert.equal(files.exploreJs.match(/explore-search\.js\?v=([^"']+)/)?.[1], "20261105-05");
+  assert.equal(keys[0], "20261202-02");
+  assert.equal(files.explore.match(/explore\.js\?v=([^"']+)/)?.[1], "20261202-02");
+  assert.equal(files.exploreJs.match(/explore-search\.js\?v=([^"']+)/)?.[1], "20261202-02");
   assert.equal(files.exploreJs.match(/growth-range\.js\?v=([^"']+)/)?.[1], "20260828-18");
   const styleKeys = [files.index, files.plugin, files.publish, files.develop, files.explore]
     .map((html) => html.match(/style\.css\?v=([^"']+)/)?.[1]);
   assert.ok(styleKeys.every(Boolean));
   assert.equal(new Set(styleKeys).size, 1);
-  assert.equal(styleKeys[0], "20261105-05");
-  assert.match(files.sharedJs, /from "\.\/themes\.js\?v=20260920-05"/);
+  assert.equal(styleKeys[0], "20261202-01");
+  assert.match(files.sharedJs, /from "\.\/themes\.js\?v=20261201-02"/);
+  assert.match(files.exploreJs, /from "\.\/themes\.js\?v=20261201-02"/);
   const faviconKeys = [files.index, files.plugin, files.publish, files.develop, files.explore]
     .map((html) => html.match(/favicon\.svg\?v=([^"']+)/)?.[1]);
   assert.ok(faviconKeys.every(Boolean));
   assert.equal(new Set(faviconKeys).size, 1);
+  assert.equal(faviconKeys[0], "20261201-02");
   assert.match(files.index, /<title>Browse Plugins \| Omarchy Plugins<\/title>/);
   for (const page of [files.index, files.plugin, files.publish, files.develop, files.explore]) {
     assert.doesNotMatch(page, /omarchy-brand-(?:action|logo)/);
   }
-  assert.match(files.index, /Browse community-built plugins for <a href="https:\/\/omarchy\.org\/"[^>]*>Omarchy Quattro<\/a>/);
-  assert.equal((files.index.match(/href="develop\.html"/g) || []).length, 2);
   assert.equal((files.index.match(/href="explore\.html"/g) || []).length, 2);
-  assert.match(files.index, /class="market-hero-actions"[\s\S]*Browse plugins[\s\S]*href="develop\.html">Develop a plugin[\s\S]*Publish a plugin/);
+  assert.doesNotMatch(files.index, /id="hero-status-pill"/);
+  assert.match(files.index, /class="market-hero-actions"[\s\S]*Browse plugins[\s\S]*Build &amp; Publish[\s\S]*class="market-hero-sublink"[\s\S]*href="publish\.html#check-plugin">Check a plugin \(4\.5 \/ 4\.6\+\)/);
   assert.match(files.index, /class="mobile-bottom"[\s\S]*>Home<[\s\S]*>Browse<[\s\S]*href="explore\.html"[\s\S]*>Explore<[\s\S]*>Publish</);
   for (const page of [files.plugin, files.develop, files.publish]) assert.match(page, /class="sidebar-link" href="explore\.html">Explore plugins<\/a>/);
-  assert.match(files.index, /class="market-nav"[\s\S]*href="#catalog" aria-label="Browse plugins" aria-current="page">Browse[\s\S]*href="explore\.html">Explore[\s\S]*href="develop\.html" aria-label="Develop a plugin">Develop[\s\S]*aria-label="Contribute a plugin">Contribute[\s\S]*href="publish\.html" aria-label="Publish a plugin">Publish/);
+  assert.match(files.index, /class="market-nav"[\s\S]*href="#catalog" aria-label="Browse plugins" aria-current="page">Browse[\s\S]*href="explore\.html">Explore[\s\S]*href="publish\.html#check-plugin" aria-label="Check plugin compatibility for Omarchy 4\.5 \/ 4\.6\+">Check[\s\S]*class="market-nav-cta" href="publish\.html" aria-label="Build and publish a plugin">Build &amp; Publish/);
   assert.match(files.develop, /class="sidebar-link active" href="develop\.html" aria-current="page">Development guide<\/a>/);
   assert.match(files.develop, /<span class="status"><i class="status-dot" aria-hidden="true"><\/i>Stable<\/span>/);
   assert.match(files.develop, /<dt>Status<\/dt><dd><span class="status-label">Stable<\/span><\/dd>/);
   assert.doesNotMatch(files.develop, />Draft<|status(?:-label)? is-caution[^>]*>Stable/);
-  assert.match(files.publish, /class="sidebar-link active" href="publish\.html" aria-current="page">Publishing guide<\/a>/);
+  assert.match(files.publish, /class="sidebar-link active" href="publish\.html" aria-current="page">Build &amp; Publish hub<\/a>/);
   assert.match(files.index, /id="catalog-pagination"[\s\S]*id="page-previous"[\s\S]*id="page-input"[\s\S]*id="page-total"[\s\S]*id="page-next"/);
   assert.match(files.style, /\.page-input \{\s*width: 28px;/);
   assert.match(files.index, /<\/nav>\s*<div id="catalog-view-toggle" class="catalog-view-toggle" hidden>\s*<button id="catalog-view-button" class="catalog-view-button" type="button" aria-controls="plugin-grid" aria-expanded="false">[\s\S]*id="catalog-view-label">Browse all plugins<[\s\S]*<span id="catalog-result-status" class="sr-only" role="status" aria-live="polite"><\/span>/);
   assert.doesNotMatch(files.index, /id="plugin-grid"[^>]*aria-live|id="page-announcement"|id="catalog-view-announcement"/);
-  assert.match(files.index, /<div id="catalog-view-dock" class="catalog-view-dock" hidden>\s*<button id="catalog-view-dock-button" type="button">\s*<span id="catalog-view-dock-status">Showing all plugins<\/span>\s*<span class="catalog-view-dock-action">Show 9 per page/);
+  assert.match(files.index, /<div id="catalog-view-dock" class="catalog-view-dock" role="region" aria-label="Catalog navigation" hidden>\s*<div class="catalog-view-dock-bar">\s*<span class="catalog-view-dock-progress" aria-hidden="true"><span id="catalog-view-dock-fill" class="catalog-view-dock-fill"><\/span><\/span>\s*<span id="catalog-view-dock-status" class="catalog-view-dock-status">[\s\S]*id="catalog-view-dock-prev"[\s\S]*id="catalog-view-dock-next"[\s\S]*id="catalog-view-dock-button"[\s\S]*id="catalog-view-dock-search"[\s\S]*id="catalog-view-dock-top"/);
   assert.match(files.index, /class="footer-status-link footer-maintainer"[\s\S]*<div class="footer-resource-links">[\s\S]*class="footer-status-link" href="https:\/\/github\.com\/omacom\/omarchy-plugin-marketplace\/blob\/main\/LICENSE"[\s\S]*MIT LICENSE[\s\S]*class="footer-status-link" href="https:\/\/github\.com\/omacom\/omarchy-plugin-marketplace"[\s\S]*GITHUB/);
   assert.match(files.readme, /## License\s+\[MIT License\]\(LICENSE\) · \[Marketplace and third-party rights notice\]\(NOTICE\.md\)\s*$/);
   assert.match(files.notice, /The \[MIT License\]\(LICENSE\) applies only to original source code and associated documentation authored for this marketplace/);
@@ -1557,7 +1588,7 @@ test("entry modules and their shared dependency use one cache key", async () => 
   assert.match(files.app, /hearts: \(a, b\) => comparePluginEngagement\(a, b, state\.engagement, "hearts"\)/);
   assert.match(files.app, /state\.engagementEnabled = false;[\s\S]*renderSortOptions\(\);[\s\S]*state\.sort !== previousSort/);
   assert.match(files.app, /data-card-plugin="\$\{escapeHtml\(plugin\.id\)\}"/);
-  assert.match(files.app, /state\.sort === sortMetric \|\| state\.sort === "rank"[\s\S]*render\(\);[\s\S]*restorePluginCardFocus\(focusToken\)[\s\S]*\} else if \(splitView\(\)\) \{\s*refreshSplitRanks\(\);/);
+  assert.match(files.app, /state\.sort === sortMetric \|\| state\.sort === "rank"[\s\S]*render\(\{ preserveShowAllRange: true, ensurePluginId: focusToken\?\.pluginId \|\| pluginId \}\);[\s\S]*restorePluginCardFocus\(focusToken\)[\s\S]*\} else if \(splitView\(\)\) \{\s*refreshSplitRanks\(\);/);
   assert.match(files.app, /Engagement loaded\. Sorted plugins by/);
   assert.match(files.app, /is unavailable because engagement stats could not be loaded/);
   assert.match(files.index, /id="search-input"[^>]*role="combobox"[^>]*aria-autocomplete="both"/);
@@ -1620,7 +1651,7 @@ test("entry modules and their shared dependency use one cache key", async () => 
   assert.match(files.pluginJs, /const targetId = currentHashId\(\);[\s\S]*let allowDeferredScroll = true;[\s\S]*currentHashId\(\) !== targetId[\s\S]*pointerdown[\s\S]*wheel[\s\S]*touchstart[\s\S]*keydown/);
   assert.equal(files.pluginJs.includes(longSecurityNoticeStart), false);
   assert.doesNotMatch(files.pluginJs, /id="trust"|Trust & source|trust-source-note|report suspicious plugins immediately/);
-  assert.match(files.publish, /<title>Publish a Plugin \| Omarchy Plugins<\/title>/);
+  assert.match(files.publish, /<title>Build &amp; Publish a Plugin \| Omarchy Plugins<\/title>/);
   assert.match(files.publish, /class="skip-link" href="#main-content"/);
   assert.match(files.publish, /href="develop\.html">Development guide<\/a>/);
   assert.match(files.develop, /<title>Develop a Plugin \| Omarchy Plugins<\/title>/);
@@ -1769,7 +1800,7 @@ test("entry modules and their shared dependency use one cache key", async () => 
     );
   }
   assert.match(files.develop, /Both files belong to one <code class="inline-code" translate="no">bar-widget<\/code> plugin\./);
-  assert.match(files.publish, /Valid <code class="inline-code" translate="no">manifest\.json<\/code> in the repository root/);
+  assert.match(files.publish, /<code class="inline-code" translate="no">manifest\.json<\/code>, <code class="inline-code" translate="no">README\.md<\/code>, and <code class="inline-code" translate="no">LICENSE<\/code> in the repository root/);
   assert.match(files.develop, /omarchy plugin validate/);
   assert.match(files.develop, /qs log -p/);
   assert.doesNotMatch(files.develop, /<script[^>]+src=["']https?:/);
@@ -1796,7 +1827,7 @@ test("entry modules and their shared dependency use one cache key", async () => 
   assert.match(files.app, /const animated = items\.length > 6 && !window\.matchMedia\("\(prefers-reduced-motion: reduce\)"\)\.matches;/);
   assert.match(files.index, /<section class="market-catalog" id="catalog"[^>]*aria-busy="true">[\s\S]*<span id="plugin-count">—<\/span>[\s\S]*<nav id="catalog-pagination"[^>]*hidden>/);
   assert.match(files.app, /async function init\(\) \{\s*renderCatalogLoading\(\);[\s\S]*await loadCatalog\(\);[\s\S]*clearCatalogLoading\(\);[\s\S]*catch \(error\) \{\s*console\.error\(error\);\s*clearCatalogLoading\(\{ failed: true \}\);/);
-  assert.match(files.app, /function renderCatalogLoading\(\) \{[\s\S]*pagination\.hidden = true;\s*grid\.innerHTML = loadingPluginCard\.repeat\(pluginsPerPage\);/);
+  assert.match(files.app, /function renderCatalogLoading\(\) \{[\s\S]*pagination\.hidden = true;\s*grid\.innerHTML = loadingPluginCard\.repeat\(loadingSkeletonCount\);/);
   assert.match(files.app, /const loadingPluginCard = `\s*<article class="plugin-card is-loading" aria-hidden="true">/);
   assert.match(files.style, /@media \(prefers-reduced-motion: reduce\) \{\s*\.skeleton, \.skeleton-line \{ animation: none;/);
   assert.match(files.style, /@keyframes landed-drift \{ from \{ transform: translateX\(-50%\); \} to \{ transform: translateX\(0\); \} \}/);
@@ -1830,27 +1861,33 @@ test("entry modules and their shared dependency use one cache key", async () => 
   assert.doesNotMatch(files.style, /\.landed-row::/);
   assert.doesNotMatch(files.style, /is-install-rate|card-install-meter/);
   assert.match(files.app, /event\?\.pointerType === "mouse"/);
-  assert.match(files.app, /grid\.innerHTML = pagePlugins\.map\(\(plugin\) => pluginCard\(plugin, \{ showNew: true, previewBack: cardPreviewBack\(plugin\) \}\)\)\.join\(""\);\s*bindCardActions\(grid\);\s*setupPreviewFlip\(grid\);/);
+  assert.match(files.app, /function renderCardGridChunked\(plugins\)[\s\S]*bindCardActions\(grid\);\s*setupPreviewFlip\(grid\);[\s\S]*renderCardGridChunked\(pagePlugins\);/);
   assert.match(files.app, /splitCard\.innerHTML = pluginCard\(plugin, \{ showNew: true \}\);/);
   assert.match(files.style, /\.button\.publish-primary:hover \{\s*border-color: color-mix\(in srgb, var\(--accent\) 82%, var\(--text\)\);/);
   assert.doesNotMatch(files.style, /#ff795b/);
-  assert.match(files.publish, /<span>3 min read<\/span>/);
-  assert.equal((files.publish.match(/class="docs-section"/g) || []).length, 3);
+  assert.match(files.publish, /<span>5 min read<\/span>/);
+  assert.equal((files.publish.match(/class="docs-section"/g) || []).length, 5);
+  assert.match(files.publish, /id="agent-prompt"[\s\S]*aria-label="Copy AI plugin builder prompt"/);
+  assert.match(files.publish, /id="check-plugin"[\s\S]*id="plugin-check-form"[\s\S]*id="plugin-check-result"/);
+  assert.match(files.publish, /https:\/\/omarchy\.org\/manual\/shell-plugins\//);
+  assert.match(files.publish, /https:\/\/github\.com\/omacom\/omarchy\/blob\/quattro\/docs\/omarchy-shell\.md/);
   assert.match(files.publish, /<details class="manifest-reference">/);
-  assert.doesNotMatch(files.publish, /id="review"|class="review-flow"|step-number">04/);
+  assert.doesNotMatch(files.publish, /id="review"|class="review-flow"/);
   assert.match(files.pluginJs, /document\.title = `\$\{plugin\.name\} \| Omarchy Plugins`/);
   assert.match(files.pluginJs, /<section class="listing-checks" aria-labelledby="listing-checks-title">/);
   assert.match(files.pluginJs, /sectionSelector: "#detail-content \.plugin-detail-article > \[id\]"/);
   assert.match(files.pluginJs, /Compatibility[\s\S]*Last checked[\s\S]*check\.commitLabel[\s\S]*snapshotVerified \? "Verified snapshot" : "Listing snapshot"[\s\S]*Branch[\s\S]*Upstream changes/);
   assert.match(files.pluginJs, /\/compare\/\$\{comparedCommits\.listingCommit\}\.\.\.\$\{comparedCommits\.upstreamCommit\}/);
   assert.doesNotMatch(files.pluginJs, /Listing provenance/);
-  assert.match(files.index, /class="market-hero-ray"[\s\S]*<canvas width="400" height="300" aria-hidden="true"><\/canvas>/);
-  assert.match(files.app, /function setupHeroRay\(\)/);
+  assert.match(files.index, /class="market-hero-wordmark"[\s\S]*<canvas class="market-hero-wordmark-canvas" width="972" height="228"><\/canvas>[\s\S]*<h1 class="hero-decrypt-heading"><span class="sr-only">Discover <\/span><span class="hero-decrypt-word" aria-hidden="true">Discover<\/span> <a class="hero-omarchy-link" href="https:\/\/omarchy\.org\/"[^>]*><span class="hero-omarchy-text" aria-hidden="true">Omarchy<\/span><span class="omarchy-wordmark hero-omarchy-mark" aria-hidden="true"><\/span><\/a> <span class="sr-only"> Plugins<\/span><span class="hero-plugins-slot" aria-hidden="true">Plugins<\/span><\/h1>[\s\S]*<p class="market-hero-tagline">Community-built plugins for people who love computers\.<\/p>/);
+  assert.match(files.app, /function setupHeroHeader\(\)/);
+  assert.match(files.app, /function setupHeroGrid\(\)/);
+  assert.match(files.app, /function setupHeroWordmark\(\)/);
+  assert.match(files.app, /function setupHeroDecrypt\(\)/);
+  assert.match(files.app, /render\(\{ preserveShowAllRange: true, ensurePluginId: focusToken\?\.pluginId \|\| pluginId \}\)/);
   assert.match(files.app, /!catalog \|\| !Array\.isArray\(catalog\.plugins\)/);
-  assert.match(files.app, /sourcePointCount = 6000/);
-  assert.match(files.app, /"ORIGINAL"[\s\S]*"COCOON"[\s\S]*"STORM"[\s\S]*"RAY"[\s\S]*"BIRD"[\s\S]*"WING"/);
-  assert.match(files.app, /runVisibleAnimation\(frame, draw, 30\)/);
-  assert.match(files.app, /const pluginsPerPage = 9/);
+  assert.match(files.app, /runVisibleAnimation\(frame, draw, 60\)/);
+  assert.match(files.app, /const pluginsPerPage = 100/);
   assert.match(files.app, /\["updated", "Recently updated"\]/);
   assert.doesNotMatch(files.index, /Recent activity/);
   assert.match(files.app, /updated: compareRecentlyUpdated,/);
@@ -1867,16 +1904,17 @@ test("entry modules and their shared dependency use one cache key", async () => 
   assert.match(files.app, /completion\.type === "fulltext" \? "text" : completion\.type/);
   assert.match(files.app, /"Search plugins, tag:media, kind:panel, or @author…"/);
   assert.match(files.app, /function filteredPlugins\(\) \{[\s\S]*searchScopePlugins\(\)\.filter\(\(plugin\) => pluginMatchesActiveSearch\(plugin\)\)/);
-  assert.match(files.app, /const taxonomyFilterTags = \["ai", "games", "security"\]/);
+  assert.match(files.app, /const taxonomyFilterTags = \["ai", "finance", "games", "security"\]/);
   assert.match(files.app, /const taxonomyCatalogFilters = \[\s*\["VPN", matchesVpnTaxonomy\],\s*\["Bar", matchesBarTaxonomy\],\s*\]/);
   assert.match(files.app, /if \(filter === "Kids"\) return matchesKidsTaxonomy\(plugin\)/);
   assert.match(files.app, /for \(const \[value, matches\] of taxonomyCatalogFilters\) \{\s*if \(filter === value\) return matches\(plugin\);/);
   assert.match(files.app, /const categoryTotals = catalogCategoryTotals\(plugins\)[\s\S]*\.filter\(\(\[value\]\) => !taxonomyCatalogFilterNames\.has\(value\)\)/);
-  assert.match(files.app, /const taxonomyFilters = taxonomyCatalogFilters[\s\S]*total: plugins\.filter\(matches\)\.length[\s\S]*\.\.\.tagFilters,\s*\.\.\.taxonomyFilters,/);
+  assert.match(files.app, /const taxonomyFilters = taxonomyCatalogFilters[\s\S]*total: taxonomyCounts\[index\][\s\S]*\.\.\.tagFilters,\s*\.\.\.taxonomyFilters,/);
   assert.match(files.taxonomyJs, /export function matchesVpnTaxonomy\(plugin\)/);
   assert.match(files.taxonomyJs, /export function matchesBarTaxonomy\(plugin\)/);
   assert.match(files.taxonomyJs, /tags\.includes\("vpn"\)/);
   assert.match(files.taxonomyJs, /export function catalogCategoryTotals\(plugins\)/);
+  assert.match(files.sharedJs, /finance: "Finance"/);
   assert.match(files.sharedJs, /vpn: "VPN"/);
   assert.doesNotMatch(files.app, /taxonomyFilterTags = \[[^\]]*"kids"/);
   assert.match(files.app, /return labels\.length \? labels : \[category \|\| "System"\]/);
@@ -1909,7 +1947,7 @@ test("entry modules and their shared dependency use one cache key", async () => 
   assert.match(files.app, /class="search-query-summary"/);
   assert.match(files.app, /tabindex="-1" aria-selected="false"/);
   assert.match(files.app, /\$\{visible\.length\} of \$\{categoryPlugins\.length\}/);
-  assert.match(files.app, /const hasResultFilter = hasSearch \|\| verificationFilters\.has\(state\.sort\);[\s\S]*count\.textContent = hasResultFilter/);
+  assert.match(files.app, /const hasResultFilter = hasSearch \|\| verificationFilters\.has\(state\.sort\) \|\| \(state\.source === "community" && state\.compat === "ready"\);[\s\S]*count\.textContent = hasResultFilter/);
   assert.match(files.app, /function pluginMatchesActiveSearch\(plugin\) \{\s*return matchesSearchSelection\(pluginSearchContext\(plugin\), \{\s*terms: state\.terms,\s*draftTerms: parseSearchDraft\(state\.query\),/);
   assert.match(files.app, /function publisherLogin\(plugin\) \{\s*return repositoryPublisher\(plugin\?\.repo\);/);
   assert.doesNotMatch(files.app, /state\.terms\.some\(|function pluginSearchText\(|function searchablePluginId\(/);
@@ -1934,21 +1972,22 @@ test("entry modules and their shared dependency use one cache key", async () => 
   assert.match(files.app, /function commitSearchDraft\(completion\) \{[\s\S]*render\(\);[\s\S]*searchSuggestionStatus\.textContent = searchResultMessage/);
   assert.match(files.app, /function clearSearchTerms\(\{ focus = true \} = \{\}\) \{[\s\S]*render\(\);[\s\S]*searchSuggestionStatus\.textContent = searchResultMessage/);
   assert.match(files.app, /const pagePlugins = state\.showAll\s*\? visible\s*: visible\.slice\(pageState\.start, pageState\.end\)/);
-  assert.match(files.app, /const controls = catalogViewControls\(totalItems, state\.showAll, pluginsPerPage\)/);
-  assert.match(files.app, /document\.body\.classList\.toggle\("catalog-show-all", controls\.reserveDockSpace\)/);
+  assert.match(files.app, /const controls = catalogViewControls\(totalItems, state\.showAll, pluginsPerPage, \{/);
+  assert.match(files.app, /document\.body\.classList\.toggle\("catalog-show-all", visible\)/);
   assert.match(files.app, /pagination\.hidden = controls\.paginationHidden/);
   assert.match(files.app, /viewToggle\.hidden = controls\.browseAllHidden/);
-  assert.match(files.app, /viewDock\.hidden = controls\.dockHidden/);
+  assert.match(files.app, /viewDock\.hidden = !visible/);
   assert.match(files.app, /viewLabel\.textContent = `Browse all \$\{totalItems\} \$\{sourceLabel\} plugin/);
-  assert.match(files.app, /viewDockStatus\.textContent = totalItems === 0[\s\S]*`No \$\{sourceLabel\} plugins found`[\s\S]*`Showing all \$\{totalItems\}/);
-  assert.match(files.app, /function placeViewDock\(\) \{[\s\S]*document\.querySelector\("#site-footer"\)\?\.before\(viewDock\)[\s\S]*grid\.insertBefore\(viewDock, cards\[pluginsPerPage\]\)/);
+  assert.match(files.app, /viewDockStatus\.textContent = `No \$\{sourceLabel\} plugins found`[\s\S]*withPrefix\(`\$\{current\} \/ \$\{totalItems\}`\)[\s\S]*withPrefix\(`\$\{current\} \/ \$\{pageState\.end\} · \$\{totalItems\}`\)/);
+  assert.match(files.app, /function appendShowAllBatch\(count = showAllBatchSize\)/);
+  assert.match(files.app, /function placeViewDock\(\) \{[\s\S]*document\.querySelector\("#site-footer"\)\?\.before\(viewDock\)/);
   assert.match(files.app, /appendCatalogViewState\(params, \{ showAll: state\.showAll, page: state\.page \}\)/);
   assert.match(files.app, /const viewState = readCatalogViewState\(params\);[\s\S]*state\.showAll = viewState\.showAll;[\s\S]*state\.page = viewState\.page/);
   assert.match(files.app, /function restoreViewScroll\(scrollTop\) \{[\s\S]*cancelViewScroll\(\);[\s\S]*if \(state\.showAll\) window\.scrollTo/);
   assert.match(files.app, /function focusCatalogResult\(\) \{[\s\S]*resultLinks\[pluginsPerPage\] \|\| resultLinks\[0\] \|\| viewDockButton[\s\S]*resultLinks\[0\] \|\| document\.querySelector\("#empty-reset"\)/);
   assert.match(files.app, /function catalogControlFocusToken\(active\) \{[\s\S]*active === searchClear[\s\S]*type: "search-clear"[\s\S]*type: "source"[\s\S]*type: "category"[\s\S]*type: "term"[\s\S]*searchTermKey/);
   assert.match(files.app, /function restoreCatalogControlFocus\(token\) \{[\s\S]*searchClear\.hidden \? search : searchClear[\s\S]*button\.dataset\.source === state\.source[\s\S]*button\.dataset\.category === state\.category[\s\S]*=== token\.key\)[\s\S]*\|\| search/);
-  assert.match(files.app, /viewButton\.addEventListener\("click", \(\) => \{[\s\S]*state\.showAll = true;[\s\S]*resultLinks\[pluginsPerPage\]\?\.focus\(\{ preventScroll: true \}\);[\s\S]*restoreViewScroll\(previousScrollTop\)/);
+  assert.match(files.app, /const enableShowAll = \(\) => \{[\s\S]*state\.showAll = true;[\s\S]*appendShowAllBatch\(showAllBatchSize\)[\s\S]*restoreViewScroll\(previousScrollTop\)/);
   assert.match(files.app, /viewDockButton\.addEventListener\("click", \(\) => \{[\s\S]*state\.showAll = false;[\s\S]*focusCatalogResult\(\);[\s\S]*grid\.scrollIntoView/);
   assert.match(files.app, /history\[historyMode === "push" \? "pushState" : "replaceState"\]/);
   assert.match(files.app, /sort\.addEventListener\("change", \(\) => \{[\s\S]*state\.sort = sort\.value;[\s\S]*state\.page = 1;[\s\S]*render\(\{ announce: true \}\)/);
@@ -1973,12 +2012,13 @@ test("entry modules and their shared dependency use one cache key", async () => 
   assert.doesNotMatch(files.pluginJs, /data-verification-tooltip|card-verification-tooltip|bindDetailVerificationTooltip/);
   assert.doesNotMatch(files.publishJs, /left-sidebar \.sidebar-link\[href\^='#'\]/);
   assert.match(files.publishJs, /markerRatio: 0\.25,[\s\S]*markerMax: 160,[\s\S]*activateLastAtPageEnd: true/);
-  assert.match(files.publish, /href="#overview" data-section-ids="overview requirements">Guide<\/a>/);
+  assert.match(files.publish, /href="#overview" data-section-ids="overview agent-prompt">Prompt<\/a>/);
   const sharedJs = await readFile(new URL("site/assets/js/shared.js", root), "utf8");
   assert.match(sharedJs, /markerRatio = 0\.55,[\s\S]*markerMax = Number\.POSITIVE_INFINITY,[\s\S]*activateLastAtPageEnd = true/);
   assert.match(sharedJs, /link\.dataset\.sectionIds[\s\S]*sectionIds\.includes\(id\)/);
   assert.match(sharedJs, /window\.scrollY \+ Math\.min\(markerMax, window\.innerHeight \* markerRatio\)/);
   assert.match(sharedJs, /section\.getBoundingClientRect\(\)\.top \+ window\.scrollY/);
+  assert.match(sharedJs, /toggle\.closest\("\.market-header, \.doc-topbar"\)/);
   assert.match(sharedJs, /`Choose color theme; current \$\{current\.name\}`/);
   assert.match(sharedJs, /applyTheme\(readStoredTheme\(\), \{ persist: false \}\)/);
   assert.match(sharedJs, /Copy failed\. Select and copy manually\./);
@@ -2054,7 +2094,7 @@ test("entry modules and their shared dependency use one cache key", async () => 
   const narrowDetailStatusMedia = styles.slice(narrowDetailStatusStart, nextResponsiveMedia);
   assert.match(narrowDetailStatusMedia, /\.right-aside \{ display: none; \}/);
   assert.match(styles, /\.card-verification:hover:not\(\.is-dismissed\) \.card-verification-tooltip,[\s\S]*\.card-verification:focus-within:not\(\.is-dismissed\) \.card-verification-tooltip,[\s\S]*\.card-verification\.is-open \.card-verification-tooltip/);
-  assert.match(files.app, /class="card-status-line">\$\{activityState\}\$\{verificationState\}/);
+  assert.match(files.app, /class="card-status-line">\$\{activityState\}\$\{compatState\}\$\{verificationState\}/);
   assert.doesNotMatch(files.app, /verification-check|✓/);
   assert.match(files.app, /data-verification-tooltip aria-expanded="false" aria-label=/);
   assert.match(files.app, /class="card-install has-control-tooltip"[\s\S]*Copy install[\s\S]*class="control-tooltip" role="tooltip" aria-hidden="true">Copy install command/);
@@ -2121,17 +2161,17 @@ test("entry modules and their shared dependency use one cache key", async () => 
   assert.match(styles, /\.catalog-view-button \{[^}]*color: var\(--accent\);/);
   assert.match(styles, /\.catalog-view-button:hover, \.catalog-view-button:focus-visible \{ color: color-mix\(in srgb, var\(--accent\) 82%, var\(--text\)\); \}/);
   assert.match(styles, /\.catalog-view-dock \{[\s\S]*position: fixed; z-index: 55;[\s\S]*bottom: calc\(20px \+ env\(safe-area-inset-bottom\)\)/);
-  assert.match(styles, /\.catalog-view-dock button \{[\s\S]*min-height: 48px;[\s\S]*background: var\(--panel-2\);[\s\S]*text-transform: uppercase/);
+  assert.match(styles, /\.catalog-view-dock-bar \{[\s\S]*min-height: 48px;[\s\S]*background: var\(--panel-2\);[\s\S]*text-transform: uppercase/);
   assert.match(styles, /\.catalog-show-all \.toast \{ bottom: calc\(88px \+ env\(safe-area-inset-bottom\)\); \}/);
   assert.match(styles, /\.catalog-show-all \.market-footer \{ padding-bottom: calc\(86px \+ env\(safe-area-inset-bottom\)\); \}/);
   assert.match(styles, /@media \(max-width: 760px\) \{[\s\S]*\.recent-grid, \.market-plugin-grid \{ grid-template-columns: minmax\(0, 1fr\); \}/);
-  assert.match(styles, /@media \(max-width: 760px\) \{[\s\S]*\.catalog-view-dock \{[\s\S]*bottom: calc\(80px \+ env\(safe-area-inset-bottom\)\);[\s\S]*\.catalog-view-dock button \{ min-height: 52px;[\s\S]*\.catalog-show-all \.toast \{ bottom: calc\(148px \+ env\(safe-area-inset-bottom\)\); \}[\s\S]*\.catalog-show-all \.market-footer \{ padding-bottom: calc\(148px \+ env\(safe-area-inset-bottom\)\); \}/);
+  assert.match(styles, /@media \(max-width: 760px\) \{[\s\S]*\.catalog-view-dock \{[\s\S]*bottom: calc\(80px \+ env\(safe-area-inset-bottom\)\);[\s\S]*\.catalog-view-dock-bar \{ min-height: 52px;[\s\S]*\.catalog-show-all \.toast \{ bottom: calc\(148px \+ env\(safe-area-inset-bottom\)\); \}[\s\S]*\.catalog-show-all \.market-footer \{ padding-bottom: calc\(148px \+ env\(safe-area-inset-bottom\)\); \}/);
   assert.match(styles, /\.footer-resource-links \{ display: flex; justify-self: end; align-items: center; gap: 18px; \}/);
   assert.doesNotMatch(styles, /\.footer-license/);
   assert.doesNotMatch(styles, /\.author-bar|\.author-select-wrap/);
   assert.match(styles, /\.market-search input::-webkit-search-cancel-button/);
   assert.match(styles, /@media \(min-width: 761px\) and \(max-width: 1059px\) \{[\s\S]*\.market-nav-detail \{ display: none; \}[\s\S]*\.market-nav a \{ padding-right: 6px; padding-left: 6px; \}/);
-  assert.match(styles, /@media \(min-width: 761px\) and \(max-width: 879px\) \{[\s\S]*\.market-brand span \{ display: none; \}/);
+  assert.match(styles, /@media \(min-width: 761px\) and \(max-width: 879px\) \{[\s\S]*\.market-brand span:not\(\.omarchy-wordmark\) \{ display: none; \}/);
   assert.match(styles, /@media \(max-width: 760px\) \{[\s\S]*\.market-nav a \{ display: none; \}/);
   assert.doesNotMatch(styles, /\.marketplace-page \{ min-width: 320px; \}/);
   assert.match(styles, /env\(safe-area-inset-bottom\)/);
@@ -2152,17 +2192,17 @@ test("entry modules and their shared dependency use one cache key", async () => 
   assert.match(styles, /\.plugin-author button \{[\s\S]*z-index: 3/);
   assert.match(styles, /\.plugin-author button \{[\s\S]*min-height: 24px/);
   assert.match(styles, /\.plugin-author button:hover, \.plugin-author button:focus-visible \{ color: var\(--accent\); \}/);
-  assert.match(files.index, /Browse community-built plugins for <a href="https:\/\/omarchy\.org\/"[^>]*>Omarchy Quattro<\/a>/);
   for (const page of [files.index, files.explore]) {
     assert.match(page, /class="footer-status"/);
-    assert.match(page, /HANCORE[\s\S]*<a class="footer-wordmark-link" href="https:\/\/omarchy\.org\/"[^>]*aria-label="Visit Omarchy">[\s\S]*<img src="assets\/img\/omarchy-wordmark\.png" alt="" width="656" height="192">\s*<\/a>[\s\S]*GITHUB/);
+    assert.match(page, /HANCORE[\s\S]*<a class="footer-wordmark-link" href="https:\/\/omarchy\.org\/"[^>]*aria-label="Visit Omarchy">[\s\S]*<span class="omarchy-wordmark" aria-hidden="true"><\/span>\s*<\/a>[\s\S]*GITHUB/);
     assert.doesNotMatch(page, /omarchy-footer(?:-still)?\.svg/);
     assert.equal((page.match(/<span>PLUGIN MARKETPLACE<\/span>/g) || []).length, 1);
   }
   assert.doesNotMatch(styles, /omarchy-brand-(?:action|logo)/);
+  assert.match(styles, /\.omarchy-wordmark \{[\s\S]*background: var\(--accent\);[\s\S]*mask: url\("\.\.\/img\/omarchy-wordmark\.svg"\) center \/ contain no-repeat;/);
   assert.match(styles, /\.footer-wordmark-link \{ display: block; border: 0; background: transparent; line-height: 0; \}/);
-  assert.match(styles, /\.footer-wordmark-link img \{[\s\S]*width: 82px; height: 24px;[\s\S]*image-rendering: pixelated;/);
-  assert.match(styles, /\.footer-wordmark-link:hover img \{ filter: brightness\(1\.15\); \}/);
+  assert.match(styles, /\.footer-wordmark-link \.omarchy-wordmark \{ width: 82px; height: 19px; \}/);
+  assert.match(styles, /\.footer-wordmark-link:hover \.omarchy-wordmark \{ filter: brightness\(1\.15\); \}/);
   assert.doesNotMatch(styles, /\.footer-wordmark-link[^}]*padding|\.footer-wordmark-link:hover[^}]*background/);
   assert.doesNotMatch(`${files.app}${files.exploreJs}${styles}`, /FooterWordmarkDecrypt|footer-wordmark-decrypt|is-decrypting/);
   assert.match(styles, /\.footer-status::before \{[\s\S]*background: linear-gradient/);
@@ -2213,7 +2253,7 @@ test("site themes stay consistent between the theme list, stylesheet, previews, 
   assert.equal(stored.get("omarchy-theme"), "kanagawa");
   for (const page of ["index", "explore", "plugin", "develop", "publish"]) {
     const html = await readFile(new URL(`site/${page}.html`, root), "utf8");
-    assert.match(html, /\/\^\[a-z0-9-\]\{1,32\}\$\/\.test\(t\|\|""\)\?t:"dark"/);
+    assert.match(html, /\/\^\[a-z0-9-\]\{1,32\}\$\/\.test\(t\|\|""\)\?t:"hackerman"/);
     assert.match(html, /class="square-action theme-toggle" type="button" aria-label="Choose color theme"[\s\S]*class="theme-toggle-label">Theme</);
     assert.doesNotMatch(html, /sun-icon|moon-icon/);
   }
@@ -2352,6 +2392,18 @@ test("split view keeps the original card and adds tiles with an overall rank", a
   assert.match(styles, /\.catalog-split \{ display: grid; grid-template-columns: minmax\(0, 1fr\) 352px;/);
   assert.match(styles, /\.split-grid \{[^}]*minmax\(140px, 1fr\)/);
   assert.match(styles, /@media \(max-width: 1100px\) \{\s*\.catalog-split \{ grid-template-columns: minmax\(0, 1fr\); \}/);
+});
+
+test("hero and header browse links focus the search field after plain clicks", async () => {
+  const root = new URL("../", import.meta.url);
+  const html = await readFile(new URL("site/index.html", root), "utf8");
+  const app = await readFile(new URL("site/assets/js/app.js", root), "utf8");
+  assert.match(html, /<nav class="market-nav"[^>]*>[\s\S]*?<a class="active" href="#catalog"/);
+  assert.match(html, /<div class="market-hero-actions">\s*<a class="button market-primary" href="#catalog">/);
+  assert.match(html, /<nav class="mobile-bottom"[^>]*>[\s\S]*?<a href="#catalog">/);
+  assert.match(app, /document\.querySelectorAll\("\.market-hero \.market-primary, \.market-nav a\[href='#catalog'\]"\)/);
+  assert.doesNotMatch(app, /\.mobile-bottom a\[href='#catalog'\]/);
+  assert.match(app, /if \(event\.ctrlKey \|\| event\.metaKey \|\| event\.shiftKey \|\| event\.button !== 0\) return;\s*\/\/[^\n]*\n\s*window\.setTimeout\(\(\) => search\.focus\(\{ preventScroll: true \}\), 0\);/);
 });
 
 test("theme text and accent surfaces meet WCAG AA contrast", async () => {
@@ -2526,8 +2578,8 @@ test("automation deploys refreshed catalogs and uses listing-specific approval",
     assert.match(workflow, /fetch-depth: 0/);
     assert.match(workflow, /persist-credentials: false/);
   }
-  // Each approval uploads two full-site artifacts of about 370 MB. Only the
-  // run's first attempt reads them, minutes later: a rerun skips approve.
+  // Publication artifacts use delta previews, while Pages artifacts remain full-site.
+  // Only the run's first attempt reads them, minutes later: a rerun skips approve.
   assert.deepEqual(approve.match(/retention-days: \d+/g), ["retention-days: 1", "retention-days: 1"]);
   assert.match(refresh, /retention-days: 7/);
   for (const workflow of [approve, refresh, deploy]) {
@@ -2564,8 +2616,8 @@ test("automation deploys refreshed catalogs and uses listing-specific approval",
   assert.match(approveJob, /permissions:\s+contents: read\s+issues: read/);
   assert.doesNotMatch(approveJob, /contents: write|pages: write|id-token: write/);
   assert.doesNotMatch(approveJob, /APPROVAL_REQUESTED_AT: \$\{\{ github\.event\.issue\.updated_at \}\}/);
-  assert.ok(approveJob.indexOf("run: npm run build") < approveJob.indexOf("run: npm test"));
-  assert.ok(approveJob.indexOf("run: npm test") < approveJob.indexOf("actions/upload-pages-artifact@"));
+  assert.ok(approveJob.indexOf("run: npm run build") < approveJob.indexOf("run: npm run test:publication"));
+  assert.ok(approveJob.indexOf("run: npm run test:publication") < approveJob.indexOf("actions/upload-pages-artifact@"));
   assert.ok(approveJob.indexOf("actions/upload-pages-artifact@") < approveJob.indexOf("name: Recheck approval"));
   assert.match(approvalPublishJob, /permissions:\s+contents: write\s+issues: read/);
   assert.ok(
@@ -2582,7 +2634,7 @@ test("automation deploys refreshed catalogs and uses listing-specific approval",
   assert.match(approvalFinalPushStep, /commits\/HEAD[\s\S]*APPROVED_COMMIT/);
   assert.match(approvalFinalPushStep, /commits\/HEAD[\s\S]*push origin HEAD:main/);
   assert.doesNotMatch(approvalFinalPushStep, /git add|git commit|git fetch/);
-  assert.doesNotMatch(approvalPublishJob, /npm ci|npm run build|npm test|setup-node/);
+  assert.doesNotMatch(approvalPublishJob, /npm ci|npm run build|npm test|npm run test:publication|setup-node/);
   assert.match(approvalPublishJob, /git fetch origin main[\s\S]*remote_main[\s\S]*EXPECTED_BASE_COMMIT/);
   assert.match(validationAnalyzeJob, /permissions:\s+contents: read\s+issues: read/);
   assert.doesNotMatch(validate, /^concurrency:/m);
@@ -2615,7 +2667,7 @@ test("automation deploys refreshed catalogs and uses listing-specific approval",
   assert.doesNotMatch(validationPublishJob, /result == 'cancelled'/);
   assert.match(approvalPublishJob, /push origin HEAD:main/);
   assert.match(approvalDeployJob, /needs: \[approve, publish\]/);
-  assert.doesNotMatch(approvalDeployJob, /actions\/checkout|npm ci|npm run build|npm test|upload-pages-artifact/);
+  assert.doesNotMatch(approvalDeployJob, /actions\/checkout|npm ci|npm run build|npm test|npm run test:publication|upload-pages-artifact/);
   assert.match(approvalDeployJob, /git ls-remote[\s\S]*EXPECTED_COMMIT/);
   assert.match(approvalDeployJob, /actions\/deploy-pages@[a-f0-9]{40}/);
 
@@ -2809,6 +2861,13 @@ test("submission tags use the curated vocabulary across web and CLI formats", ()
       includeSuggestedTag: false,
     })).tags,
     ["games", "media", "vpn"],
+  );
+  assert.deepEqual(
+    parseSubmissionBody(submissionBody({
+      tags: "Bar, Finance, Quickshell",
+      includeSuggestedTag: false,
+    })).tags,
+    ["bar", "finance", "quickshell"],
   );
   assert.deepEqual(
     parseSubmissionBody(submissionBody({
@@ -4137,7 +4196,7 @@ test("plugin manifests require stable marketplace identity fields", () => {
     entryPoints: { barWidget: "Widget.qml" }
   };
   assert.equal(validateManifest(manifest, "manifest.json"), manifest);
-  for (const defaultSection of ["left", "center", "right"]) {
+  for (const defaultSection of ["left", "centerBegin", "center", "centerEnd", "tray", "right"]) {
     const withDefaultSection = {
       ...manifest,
       barWidget: { defaultSection },
@@ -4149,14 +4208,14 @@ test("plugin manifests require stable marketplace identity fields", () => {
       { ...manifest, barWidget: { defaultSection: "bottom" } },
       "manifest.json",
     ),
-    /defaultSection.*left, center, or right/,
+    /defaultSection.*left, centerBegin, center, centerEnd, tray, or right/,
   );
   assert.throws(
     () => validateManifest(
       { ...manifest, barWidget: { defaultSection: 1 } },
       "manifest.json",
     ),
-    /defaultSection.*left, center, or right/,
+    /defaultSection.*left, centerBegin, center, centerEnd, tray, or right/,
   );
   assert.throws(
     () => validateManifest({ ...manifest, description: "" }, "manifest.json"),
@@ -4316,4 +4375,531 @@ test("generated source plugins retain manifest paths and local preview assets", 
   assert.equal(omni.manifestPath, "omni/manifest.json");
   assert.match(lacuna.previewImage, /^assets\/img\/plugins\/.*-detail\.webp$/);
   assert.match(lacuna.previewThumbnail, /^assets\/img\/plugins\/.*-card\.webp$/);
+});
+
+test("static Omarchy 4.5+ compatibility checker validates repos, manifests, and QML patterns", async () => {
+  const {
+    buildFixPrompt,
+    checkQmlCompatibility,
+    checkRepositoryReadiness,
+    isExcludedCompatQmlPath,
+    parseGitHubRepoInput,
+  } = await import(new URL("../site/assets/js/compat-check.js", import.meta.url));
+
+  assert.equal(isExcludedCompatQmlPath("demo/shell.qml"), true);
+  assert.equal(isExcludedCompatQmlPath("demos/preview.qml"), true);
+  assert.equal(isExcludedCompatQmlPath("examples/widget.qml"), true);
+  assert.equal(isExcludedCompatQmlPath("docs/sample.qml"), true);
+  assert.equal(isExcludedCompatQmlPath("mocks/Bar.qml"), true);
+  assert.equal(isExcludedCompatQmlPath("harness/shell.qml"), true);
+  assert.equal(isExcludedCompatQmlPath("tests/harness/shell.qml"), true);
+  assert.equal(isExcludedCompatQmlPath("ui/DemoCard.qml"), false);
+  assert.equal(isExcludedCompatQmlPath("BarWidget.qml"), false);
+  assert.equal(isExcludedCompatQmlPath("demo/BarWidget.qml", new Set(["demo/BarWidget.qml"])), false);
+  const [buildScriptSource, publishScriptSource] = await Promise.all([
+    readFile(new URL("../scripts/build-catalog.mjs", import.meta.url), "utf8"),
+    readFile(new URL("../site/assets/js/publish.js", import.meta.url), "utf8"),
+  ]);
+  assert.match(buildScriptSource, /isExcludedCompatQmlPath\(relativePath, entryPointPaths\)/);
+  assert.match(publishScriptSource, /isExcludedCompatQmlPath\(relativePath, relativeEntryPointPaths\)/);
+
+  assert.deepEqual(parseGitHubRepoInput("https://github.com/acme/omarchy-clock.git"), {
+    owner: "acme",
+    repo: "omarchy-clock",
+    slug: "acme/omarchy-clock",
+    url: "https://github.com/acme/omarchy-clock",
+  });
+  assert.equal(parseGitHubRepoInput("acme/omarchy-clock")?.slug, "acme/omarchy-clock");
+  assert.equal(parseGitHubRepoInput("https://example.com/acme/clock"), null);
+
+  const cleanReport = checkRepositoryReadiness({
+    treeEntries: [
+      { path: "manifest.json", type: "blob", mode: "100644" },
+      { path: "BarWidget.qml", type: "blob", mode: "100644" },
+      { path: "README.md", type: "blob", mode: "100644" },
+      { path: "LICENSE", type: "blob", mode: "100644" },
+      { path: "preview.png", type: "blob", mode: "100644" },
+    ],
+    manifest: {
+      schemaVersion: 1,
+      id: "io.github.acme.clean-widget",
+      name: "Clean Widget",
+      version: "1.0.0",
+      author: "Acme",
+      description: "A clean Omarchy 4.5+ widget.",
+      kinds: ["bar-widget"],
+      entryPoints: { barWidget: "BarWidget.qml" },
+      barWidget: { defaultSection: "centerEnd" },
+    },
+    qmlFiles: [{
+      path: "BarWidget.qml",
+      content: `import QtQuick
+import qs.Commons as Commons
+import qs.Ui
+// Comment mentioning Color.background should not trigger
+BarWidget {
+  readonly property bool isVert: root.vertical
+  Rectangle { color: Commons.Color.background; border.color: root.barForeground }
+}`,
+    }],
+    textFiles: [{ path: "README.md", content: "# Clean Widget\nomarchy plugin add https://github.com/acme/clean-widget.git" }],
+    catalogIds: new Set(["io.github.other.widget"]),
+  });
+  assert.equal(cleanReport.status, "compatible");
+  assert.equal(cleanReport.errors.length, 0);
+  assert.equal(cleanReport.warnings.length, 0);
+  assert.equal(buildFixPrompt("https://github.com/acme/clean-widget", cleanReport), "");
+
+  const brokenQml = checkQmlCompatibility([{
+    path: "Panel.qml",
+    content: `import QtQuick
+import qs.Commons
+import qs.Ui
+Panel {
+  Rectangle { color: Color.background }
+  Text { color: Commons.Color.fg }
+  Component.onCompleted: {
+    shell.serviceFor("omarchy.lock")
+    pluginRegistry.firstPartyPlugins
+    Quickshell.execDetached(["quickshell", "-p", "other.qml"])
+  }
+}`,
+  }], { kinds: ["bar-widget"], entryPoints: { barWidget: "Panel.qml" } });
+  const ids = new Set(brokenQml.map((item) => item.id));
+  assert.ok(ids.has("qt612-unqualified-color"));
+  assert.ok(ids.has("legacy-bg-fg-color-key"));
+  assert.ok(ids.has("third-party-service-restricted"));
+  assert.ok(ids.has("third-party-registry-restricted"));
+  assert.ok(ids.has("second-quickshell-process"));
+  assert.ok(ids.has("bar-widget-no-vertical-support"));
+
+  const brokenRepo = checkRepositoryReadiness({
+    treeEntries: [
+      { path: "manifest.json", type: "blob", mode: "100644" },
+      { path: "link.qml", type: "blob", mode: "120000" },
+    ],
+    manifest: {
+      schemaVersion: "1",
+      id: "omarchy.bad",
+      name: "Bad",
+      version: "1.0.0",
+      kinds: ["bar-widget"],
+      entryPoints: { barWidget: "Missing.qml" },
+    },
+    qmlFiles: [],
+    textFiles: [{ path: "install.sh", content: "echo 'user ALL=(ALL) NOPASSWD: ALL'" }],
+  });
+  assert.equal(brokenRepo.status, "incompatible");
+  const repoErrorIds = new Set(brokenRepo.errors.map((item) => item.id));
+  assert.ok(repoErrorIds.has("repo-symlinks"));
+  assert.ok(repoErrorIds.has("manifest-schema-version"));
+  assert.ok(repoErrorIds.has("manifest-id-reserved"));
+  assert.ok(repoErrorIds.has("manifest-entrypoint-missing"));
+  assert.ok(repoErrorIds.has("repo-readme-missing"));
+  assert.ok(repoErrorIds.has("repo-license-missing"));
+  assert.ok(repoErrorIds.has("security-sudoers-all"));
+  const fixPrompt = buildFixPrompt("https://github.com/acme/bad", brokenRepo);
+  assert.match(fixPrompt, /omarchy plugin validate/);
+  assert.match(fixPrompt, /Unsupported schemaVersion/);
+
+  // Parity between browser validatePluginManifest and submission validateManifest
+  const { validatePluginManifest } = await import(new URL("../site/assets/js/compat-check.js", import.meta.url));
+  const validCommunityManifest = {
+    schemaVersion: 1,
+    id: "io.github.acme.parity-widget",
+    name: "Parity Widget",
+    version: "1.0.0",
+    author: "Acme",
+    license: "MIT",
+    description: "Valid community manifest.",
+    kinds: ["bar-widget"],
+    entryPoints: { barWidget: "BarWidget.qml" },
+    barWidget: { defaultSection: "centerEnd" },
+  };
+  const parityFiles = new Set(["manifest.json", "BarWidget.qml"]);
+  for (const section of ["left", "centerBegin", "center", "centerEnd", "tray", "right"]) {
+    const candidate = { ...validCommunityManifest, barWidget: { defaultSection: section } };
+    assert.doesNotThrow(() => validateManifest(structuredClone(candidate), "manifest.json", { community: true }));
+    const browserErrors = validatePluginManifest(candidate, parityFiles).filter((item) => item.severity === "error");
+    assert.equal(browserErrors.length, 0, `expected zero browser errors for defaultSection=${section}`);
+  }
+  const invalidParityCases = [
+    { ...validCommunityManifest, author: "" },
+    { ...validCommunityManifest, description: "   " },
+    { ...validCommunityManifest, id: "io.github.Acme.MixedCase" },
+    { ...validCommunityManifest, barWidget: { defaultSection: "bottom" } },
+    { ...validCommunityManifest, license: "" },
+    { ...validCommunityManifest, name: "Bad\u0007Name" },
+  ];
+  for (const invalidCase of invalidParityCases) {
+    assert.throws(() => validateManifest(structuredClone(invalidCase), "manifest.json", { community: true }));
+    const browserErrors = validatePluginManifest(invalidCase, parityFiles).filter((item) => item.severity === "error");
+    assert.ok(browserErrors.length > 0, `expected browser error for ${JSON.stringify(invalidCase)}`);
+  }
+
+  // Falsy non-object JSON manifest values (null, false, 0, "") must fail validation
+  const minimalTree = [
+    { path: "manifest.json", type: "blob", mode: "100644" },
+    { path: "README.md", type: "blob", mode: "100644" },
+    { path: "LICENSE", type: "blob", mode: "100644" },
+  ];
+  for (const falsyManifest of [null, false, 0, ""]) {
+    const falsyReport = checkRepositoryReadiness({
+      treeEntries: minimalTree,
+      manifest: falsyManifest,
+      manifestError: "",
+      qmlFiles: [],
+      textFiles: [],
+    });
+    assert.equal(falsyReport.status, "incompatible");
+    assert.ok(falsyReport.errors.some((item) => item.id === "manifest-json"));
+  }
+
+  // Comments must not trigger false-positive service or Quickshell launch errors
+  const commentedQml = checkQmlCompatibility([{
+    path: "BarWidget.qml",
+    content: `import QtQuick
+import qs.Commons as Commons
+import qs.Ui
+// Previously used shell.serviceFor("omarchy.lock")
+/* Do not call shell.firstPartyServiceFor("omarchy.polkit")
+   or Quickshell.execDetached(["quickshell", "-p", "other.qml"]) */
+BarWidget {
+  readonly property bool isVert: root.vertical
+  Rectangle { color: Commons.Color.background }
+}`,
+  }], { kinds: ["bar-widget"], entryPoints: { barWidget: "BarWidget.qml" } });
+  assert.equal(commentedQml.filter((item) => item.severity === "error").length, 0);
+
+  // Unread or omitted files must report an incomplete scan instead of a clean pass
+  const unreadReport = checkRepositoryReadiness({
+    treeEntries: [
+      { path: "manifest.json", type: "blob", mode: "100644" },
+      { path: "BarWidget.qml", type: "blob", mode: "100644" },
+      { path: "README.md", type: "blob", mode: "100644" },
+      { path: "LICENSE", type: "blob", mode: "100644" },
+      { path: "preview.png", type: "blob", mode: "100644" },
+    ],
+    manifest: validCommunityManifest,
+    qmlFiles: [{ path: "BarWidget.qml", content: null }],
+    textFiles: [],
+    scanMeta: { unreadFiles: ["BarWidget.qml"], omittedQmlCount: 2, treeTruncated: true },
+  });
+  assert.equal(unreadReport.status, "incomplete");
+  assert.equal(unreadReport.incomplete, true);
+  assert.equal(unreadReport.summary.qmlScanned, 0);
+  assert.equal(unreadReport.summary.unreadCount, 1);
+  assert.ok(unreadReport.warnings.some((item) => item.id === "scan-unread-files"));
+  assert.ok(unreadReport.warnings.some((item) => item.id === "scan-omitted-files"));
+});
+
+test("catalog builder inspects Omarchy 4.5 / 4.6+ QML compatibility and backfills cleanly", async () => {
+  const manifest = {
+    schemaVersion: 1,
+    id: "io.github.example.clock",
+    name: "Clock",
+    version: "1.0.0",
+    author: "Example",
+    description: "Minimal clock widget.",
+    kinds: ["bar-widget"],
+    entryPoints: { barWidget: "BarWidget.qml" },
+  };
+  const baseContext = {
+    repository: { owner: "example", repository: "clock", slug: "example/clock" },
+    commitSha: "b".repeat(40),
+    tree: [
+      { path: "manifest.json", type: "blob", mode: "100644", size: 250 },
+      { path: "BarWidget.qml", type: "blob", mode: "100644", size: 180 },
+    ],
+  };
+
+  const originalFetch = globalThis.fetch;
+  try {
+    // 1. Clean QML -> ready
+    globalThis.fetch = async () => new Response(
+      'import QtQuick\nimport qs.Commons as Commons\nRectangle { color: Commons.Color.background }\n',
+      { status: 200 },
+    );
+    assert.deepEqual(
+      await inspectPluginOmarchyCompat(baseContext, manifest, "manifest.json"),
+      { status: "ready" },
+    );
+
+    // 2. Incomplete tree with no errors -> omitted (null) instead of false ready
+    assert.equal(
+      await inspectPluginOmarchyCompat(baseContext, manifest, "manifest.json", { treeIncomplete: true }),
+      null,
+    );
+
+    // 3. Unqualified Color.* -> needs-fixes even when tree is incomplete
+    globalThis.fetch = async () => new Response(
+      'import QtQuick\nimport qs.Commons\nRectangle { color: Color.background }\n',
+      { status: 200 },
+    );
+    assert.deepEqual(
+      await inspectPluginOmarchyCompat(baseContext, manifest, "manifest.json", { treeIncomplete: true }),
+      { status: "needs-fixes", issues: ["qt612-unqualified-color"] },
+    );
+
+    // 4. Unreadable QML -> fails open (null)
+    globalThis.fetch = async () => new Response("Not Found", { status: 404 });
+    assert.equal(
+      await inspectPluginOmarchyCompat(baseContext, manifest, "manifest.json"),
+      null,
+    );
+
+    // 4b. Undeclared demo/shell.qml is ignored, while a declared entry point under demo/
+    // is still fetched and scanned even when pruned from a GraphQL tree
+    globalThis.fetch = async (url) => {
+      const target = String(url);
+      if (target.endsWith("/demo/BarWidget.qml") || target.endsWith("/demo/shell.qml")) {
+        return new Response("import QtQuick\nimport qs.Commons\nRectangle { color: Color.background }\n", { status: 200 });
+      }
+      return new Response("import QtQuick\nimport qs.Commons as Commons\nRectangle { color: Commons.Color.background }\n", { status: 200 });
+    };
+    assert.deepEqual(
+      await inspectPluginOmarchyCompat(
+        {
+          ...baseContext,
+          tree: [
+            ...baseContext.tree,
+            { path: "demo/shell.qml", type: "blob", mode: "100644", size: 120 },
+          ],
+        },
+        manifest,
+        "manifest.json",
+      ),
+      { status: "ready" },
+    );
+    assert.deepEqual(
+      await inspectPluginOmarchyCompat(
+        baseContext,
+        { kinds: ["bar-widget"], entryPoints: { barWidget: "demo/BarWidget.qml" } },
+        "manifest.json",
+      ),
+      { status: "needs-fixes", issues: ["qt612-unqualified-color"] },
+    );
+
+    // 5. backfillOmarchyCompat updates catalog atomically without touching other fields
+    const tempDir = await mkdtemp(join(tmpdir(), "omarchy-compat-backfill-"));
+    const tempCatalogPath = join(tempDir, "catalog.json");
+    const sampleCatalog = {
+      generatedAt: "2026-12-01T10:00:00.000Z",
+      stateSchemaVersion: 2,
+      mode: "production",
+      plugins: [
+        {
+          id: "io.github.example.ready",
+          name: "Ready",
+          repo: "https://github.com/example/ready",
+          sourceType: "community",
+          manifestPath: "manifest.json",
+          upstreamObservedCommit: "c".repeat(40),
+          upstreamCheckStatus: "passed",
+        },
+        {
+          id: "io.github.example.broken",
+          name: "Broken",
+          repo: "https://github.com/example/broken",
+          sourceType: "community",
+          manifestPath: "manifest.json",
+          upstreamObservedCommit: "d".repeat(40),
+          upstreamCheckStatus: "passed",
+        },
+        {
+          id: "omarchy.clock",
+          name: "Clock",
+          repo: "https://github.com/omacom/omarchy",
+          sourceType: "builtin",
+          builtIn: true,
+        },
+      ],
+      warnings: [],
+    };
+    await writeFile(tempCatalogPath, `${JSON.stringify(sampleCatalog, null, 2)}\n`, "utf8");
+
+    const trees = new Map([
+      [`example/ready@${"c".repeat(40)}`, {
+        incomplete: false,
+        entries: [
+          { path: "manifest.json", type: "blob", mode: "100644", size: 200 },
+          { path: "BarWidget.qml", type: "blob", mode: "100644", size: 120 },
+        ],
+      }],
+      [`example/broken@${"d".repeat(40)}`, {
+        incomplete: false,
+        entries: [
+          { path: "manifest.json", type: "blob", mode: "100644", size: 200 },
+          { path: "BarWidget.qml", type: "blob", mode: "100644", size: 120 },
+        ],
+      }],
+    ]);
+    globalThis.fetch = async (url) => {
+      const target = String(url);
+      if (target.endsWith("/manifest.json")) {
+        return new Response(JSON.stringify(manifest), { status: 200 });
+      }
+      if (target.includes("/example/ready/")) {
+        return new Response('import qs.Commons as Commons\nRectangle { color: Commons.Color.background }\n', { status: 200 });
+      }
+      return new Response('import qs.Commons\nRectangle { color: Color.background }\n', { status: 200 });
+    };
+    try {
+      const summary = await backfillOmarchyCompat({
+        catalogPath: tempCatalogPath,
+        checkedAt: "2026-12-01T12:00:00.000Z",
+        trees,
+      });
+      assert.equal(summary.changed, true);
+      assert.equal(summary.ready, 1);
+      assert.equal(summary.needsFixes, 1);
+      const updated = JSON.parse(await readFile(tempCatalogPath, "utf8"));
+      assert.equal(updated.generatedAt, "2026-12-01T12:00:00.000Z");
+      assert.deepEqual(updated.plugins[0].omarchyCompat, { status: "ready" });
+      assert.deepEqual(updated.plugins[1].omarchyCompat, {
+        status: "needs-fixes",
+        issues: ["qt612-unqualified-color"],
+      });
+      assert.equal(updated.plugins[2].omarchyCompat, undefined);
+
+      // Missing GITHUB_TOKEN must fail loudly instead of silently skipping all plugins
+      const previousToken = process.env.GITHUB_TOKEN;
+      delete process.env.GITHUB_TOKEN;
+      try {
+        await assert.rejects(
+          () => backfillOmarchyCompat({ catalogPath: tempCatalogPath }),
+          /GITHUB_TOKEN is required/,
+        );
+      } finally {
+        if (previousToken !== undefined) process.env.GITHUB_TOKEN = previousToken;
+      }
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("shared Omarchy 4.5 / 4.6+ compatibility helpers and UI wiring stay aligned", async () => {
+  const {
+    compatCheckerUrl,
+    matchesOmarchyCompat,
+    pluginOmarchyCompatState,
+  } = await import(new URL("../site/assets/js/shared.js", import.meta.url));
+  const {
+    checkRepositoryReadiness,
+    normalizeManifestPath,
+  } = await import(new URL("../site/assets/js/compat-check.js", import.meta.url));
+
+  assert.equal(pluginOmarchyCompatState({ builtIn: true, omarchyCompat: { status: "ready" } }), null);
+  assert.equal(pluginOmarchyCompatState({ placeholder: true, omarchyCompat: { status: "ready" } }), null);
+  assert.equal(pluginOmarchyCompatState({ id: "example.none" }), null);
+
+  const ready = pluginOmarchyCompatState({ id: "example.ok", omarchyCompat: { status: "ready" } });
+  assert.equal(ready.status, "ready");
+  assert.equal(ready.label, "Compatible");
+  assert.match(ready.explanation, /Not a runtime test or security audit/);
+
+  const needsFixes = pluginOmarchyCompatState({
+    id: "example.old",
+    omarchyCompat: { status: "needs-fixes", issues: ["qt612-unqualified-color"] },
+  });
+  assert.equal(needsFixes.status, "needs-fixes");
+  assert.equal(needsFixes.label, "Needs update");
+  assert.match(needsFixes.explanation, /Qt 6\.12/);
+  assert.match(needsFixes.explanation, /Not a runtime test or security audit/);
+
+  assert.equal(matchesOmarchyCompat({ omarchyCompat: { status: "ready" } }, "ready"), true);
+  assert.equal(matchesOmarchyCompat({ omarchyCompat: { status: "needs-fixes" } }, "ready"), false);
+  assert.equal(matchesOmarchyCompat({ builtIn: true }, "ready"), true);
+  assert.equal(matchesOmarchyCompat({ id: "example.none" }, "all"), true);
+
+  assert.equal(
+    compatCheckerUrl({ repo: "https://github.com/example/root", manifestPath: "manifest.json" }),
+    "publish.html?repo=https%3A%2F%2Fgithub.com%2Fexample%2Froot#check-plugin",
+  );
+  assert.equal(
+    compatCheckerUrl({ repo: "https://github.com/bjarneo/omarchy-shell-plugins", manifestPath: "omni/manifest.json" }),
+    "publish.html?repo=https%3A%2F%2Fgithub.com%2Fbjarneo%2Fomarchy-shell-plugins&manifest=omni%2Fmanifest.json#check-plugin",
+  );
+  assert.equal(compatCheckerUrl({ repo: "https://evil.example/a/b" }), "");
+  assert.equal(normalizeManifestPath("../evil/manifest.json"), "manifest.json");
+  assert.equal(normalizeManifestPath("omni/manifest.json"), "omni/manifest.json");
+
+  const nestedReport = checkRepositoryReadiness({
+    treeEntries: [
+      { path: "README.md", type: "blob", mode: "100644" },
+      { path: "LICENSE", type: "blob", mode: "100644" },
+      { path: "omni/manifest.json", type: "blob", mode: "100644" },
+      { path: "omni/BarWidget.qml", type: "blob", mode: "100644" },
+    ],
+    manifestPath: "omni/manifest.json",
+    manifest: {
+      schemaVersion: 1,
+      id: "omni",
+      name: "Omni",
+      version: "1.0.0",
+      author: "bjarneo",
+      description: "Nested plugin test.",
+      kinds: ["bar-widget"],
+      entryPoints: { barWidget: "BarWidget.qml" },
+    },
+    qmlFiles: [{
+      path: "omni/BarWidget.qml",
+      content: "import qs.Commons as Commons\nBarWidget { readonly property bool v: root.vertical; Rectangle { color: Commons.Color.background } }\n",
+    }],
+  });
+  assert.equal(nestedReport.errors.length, 0);
+  assert.notEqual(nestedReport.status, "incompatible");
+
+  const [indexHtml, appJs, pluginJs, publishJs] = await Promise.all([
+    readFile(new URL("../site/index.html", import.meta.url), "utf8"),
+    readFile(new URL("../site/assets/js/app.js", import.meta.url), "utf8"),
+    readFile(new URL("../site/assets/js/plugin.js", import.meta.url), "utf8"),
+    readFile(new URL("../site/assets/js/publish.js", import.meta.url), "utf8"),
+  ]);
+  assert.match(indexHtml, /id="compat-filter" class="compat-toggle"/);
+  assert.match(appJs, /params\.set\("compat", "ready"\)/);
+  assert.match(appJs, /params\.get\("compat"\) === "ready"/);
+  assert.match(appJs, /compatCheckerUrl\(plugin\)/);
+  assert.match(pluginJs, /Omarchy compatibility/);
+  assert.match(pluginJs, /compatCheckerUrl\(plugin\)/);
+  assert.match(publishJs, /urlParams\.get\("repo"\)/);
+  assert.match(publishJs, /urlParams\.get\("manifest"\)/);
+});
+
+test("submission validation report includes machine-readable full commit SHA marker", async () => {
+  const { buildSubmissionValidationReport } = await import(
+    new URL("../scripts/validate-submission.mjs", import.meta.url),
+  );
+  const sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+  const report = buildSubmissionValidationReport("https://github.com/example/plugin", {
+    repository: "example/plugin",
+    commitSha: sha.toUpperCase(),
+    preview: true,
+    manifests: [{
+      id: "example.plugin",
+      name: "Example Plugin",
+      version: "1.0.0",
+      path: "manifest.json",
+    }],
+  });
+  assert.match(report, /^<!-- marketplace-validation -->\n<!-- marketplace-validation-commit:a1b2c3d4e5f60718293a4b5c6d7e8f9012345678 -->\n/);
+  assert.match(report, /Quattro compatibility passed at commit `a1b2c3d`/);
+  assert.match(report, /it is not a security review\./);
+
+  const malformedReport = buildSubmissionValidationReport("https://github.com/example/plugin", {
+    repository: "example/plugin",
+    commitSha: "not-a-full-sha",
+    preview: false,
+    manifests: [{
+      id: "example.plugin",
+      name: "Example Plugin",
+      version: "1.0.0",
+      path: "manifest.json",
+    }],
+  });
+  assert.match(malformedReport, /^<!-- marketplace-validation -->\n## Marketplace validation/);
+  assert.doesNotMatch(malformedReport, /marketplace-validation-commit:/);
 });

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   copyFile,
+  link,
   mkdir,
   mkdtemp,
   readFile,
@@ -22,9 +23,15 @@ import { parseGitHubRepository } from "./github-repository.mjs";
 import {
   assertObservedRepositoryIdentity,
   isObservedRepositoryRename,
+  parseRepositoryIdentity,
   sourceRepositoryPluginIds,
   validateRegistryRepositoryMigrations,
 } from "./repository-identity.mjs";
+import {
+  checkQmlCompatibility,
+  isExcludedCompatQmlPath,
+  nonRuntimeCompatDirPattern,
+} from "../site/assets/js/compat-check.js";
 
 export { parseGitHubRepository } from "./github-repository.mjs";
 
@@ -41,6 +48,7 @@ const fileLimit = 1024 * 1024;
 const graphqlResponseByteLimit = 2 * 1024 * 1024;
 const requestTimeout = 15_000;
 export const catalogRefreshGraphqlBatchSize = 50;
+export const catalogRefreshGraphqlMaxConcurrency = 4;
 export const catalogRefreshGraphqlBudgetReserve = 50;
 export const catalogRefreshGraphqlPointsPerBatchReserve = 10;
 const catalogRefreshGraphqlAttempts = 3;
@@ -49,6 +57,7 @@ export const catalogRefreshRestBudgetReserve = 500;
 export const catalogSourceValidationVersion = 1;
 const accents = ["lime", "amber", "coral", "cyan", "violet", "rose"];
 const supportedKinds = new Set(["bar", "bar-widget", "menu", "overlay", "panel", "service"]);
+const supportedBarSections = ["left", "centerBegin", "center", "centerEnd", "tray", "right"];
 const supportedPreviewFormats = new Set(["png", "jpeg", "webp", "avif", "heif"]);
 const builtInTaxonomyTags = Object.freeze({
   "omarchy.agents": ["ai"],
@@ -565,12 +574,16 @@ export async function resolveFullRefreshIdentities(sources, options = {}) {
   }
   const batchSize = options.batchSize || catalogRefreshGraphqlBatchSize;
   const budgetReserve = options.budgetReserve ?? catalogRefreshGraphqlBudgetReserve;
+  const concurrency = options.concurrency ?? 1;
   if (
     !Number.isSafeInteger(batchSize)
     || batchSize < 1
     || batchSize > catalogRefreshGraphqlBatchSize
     || !Number.isSafeInteger(budgetReserve)
     || budgetReserve < 0
+    || !Number.isSafeInteger(concurrency)
+    || concurrency < 1
+    || concurrency > catalogRefreshGraphqlMaxConcurrency
   ) {
     throw new CatalogBuildError("github-graphql-invalid", "Catalog refresh GraphQL limits are invalid");
   }
@@ -583,7 +596,11 @@ export async function resolveFullRefreshIdentities(sources, options = {}) {
   }
   if (!sources.length) return new Map();
 
-  const batchCount = Math.ceil(sources.length / batchSize);
+  const batches = [];
+  for (let offset = 0; offset < sources.length; offset += batchSize) {
+    batches.push(sources.slice(offset, offset + batchSize));
+  }
+  const batchCount = batches.length;
   const preflight = await githubGraphql(
     "query CatalogRefreshBudget{rateLimit{cost limit remaining resetAt}}",
   );
@@ -595,52 +612,61 @@ export async function resolveFullRefreshIdentities(sources, options = {}) {
   );
 
   const identities = new Map();
-  for (let offset = 0; offset < sources.length; offset += batchSize) {
-    const batch = sources.slice(offset, offset + batchSize);
-    const request = catalogRefreshIdentityQuery(batch);
-    const result = await githubGraphql(request.query, request.variables);
-    if (!result.data || typeof result.data !== "object" || Array.isArray(result.data)) {
-      throw new CatalogBuildError(
-        "github-graphql-invalid",
-        "GitHub GraphQL returned no catalog identity data",
-      );
-    }
-    const failedAliases = graphqlBatchSourceErrors(result, request.entries);
-    for (const entry of request.entries) {
-      if (!Object.hasOwn(result.data, entry.alias)) {
+  let observedMaxBatchCost = catalogRefreshGraphqlPointsPerBatchReserve;
+  for (let batchIndex = 0; batchIndex < batchCount; batchIndex += concurrency) {
+    const wave = batches.slice(batchIndex, batchIndex + concurrency);
+    const waveRequests = wave.map((batch) => catalogRefreshIdentityQuery(batch));
+    const waveResults = await Promise.all(
+      waveRequests.map((request) => githubGraphql(request.query, request.variables)),
+    );
+    let lowestRateLimit = null;
+    for (let waveOffset = 0; waveOffset < waveRequests.length; waveOffset += 1) {
+      const request = waveRequests[waveOffset];
+      const result = waveResults[waveOffset];
+      if (!result.data || typeof result.data !== "object" || Array.isArray(result.data)) {
         throw new CatalogBuildError(
           "github-graphql-invalid",
-          "GitHub GraphQL omitted a catalog source identity",
+          "GitHub GraphQL returned no catalog identity data",
         );
       }
-      if (failedAliases.has(entry.alias)) {
-        identities.set(entry.key, Object.freeze({
-          error: new CatalogCheckError(
-            "repository-unreachable",
-            `${entry.repository.slug}: repository identity is unavailable`,
-          ),
-        }));
-        continue;
+      const failedAliases = graphqlBatchSourceErrors(result, request.entries);
+      for (const entry of request.entries) {
+        if (!Object.hasOwn(result.data, entry.alias)) {
+          throw new CatalogBuildError(
+            "github-graphql-invalid",
+            "GitHub GraphQL omitted a catalog source identity",
+          );
+        }
+        if (failedAliases.has(entry.alias)) {
+          identities.set(entry.key, Object.freeze({
+            error: new CatalogCheckError(
+              "repository-unreachable",
+              `${entry.repository.slug}: repository identity is unavailable`,
+            ),
+          }));
+          continue;
+        }
+        try {
+          identities.set(entry.key, Object.freeze({
+            context: graphqlSourceIdentity(entry, result.data[entry.alias], {
+              isolateRenamedRepositories: options.isolateRenamedRepositories === true,
+            }),
+          }));
+        } catch (error) {
+          if (!(error instanceof CatalogCheckError)) throw error;
+          identities.set(entry.key, Object.freeze({ error }));
+        }
       }
-      try {
-        identities.set(entry.key, Object.freeze({
-          context: graphqlSourceIdentity(entry, result.data[entry.alias], {
-            isolateRenamedRepositories: options.isolateRenamedRepositories === true,
-          }),
-        }));
-      } catch (error) {
-        if (!(error instanceof CatalogCheckError)) throw error;
-        identities.set(entry.key, Object.freeze({ error }));
+      observedMaxBatchCost = Math.max(observedMaxBatchCost, result.rateLimit.cost);
+      if (!lowestRateLimit || result.rateLimit.remaining < lowestRateLimit.remaining) {
+        lowestRateLimit = result.rateLimit;
       }
     }
-    const completedBatches = Math.floor(offset / batchSize) + 1;
+    const completedBatches = batchIndex + wave.length;
     const remainingBatches = batchCount - completedBatches;
     assertGraphqlBudget(
-      result.rateLimit,
-      remainingBatches * Math.max(
-        catalogRefreshGraphqlPointsPerBatchReserve,
-        result.rateLimit.cost,
-      ) + budgetReserve,
+      lowestRateLimit,
+      remainingBatches * observedMaxBatchCost + budgetReserve,
       "remaining catalog refresh identity batches",
     );
   }
@@ -814,12 +840,12 @@ export function validateManifest(manifest, manifestPath, { community = false } =
     && Object.hasOwn(manifest.barWidget, "defaultSection")
     && (
       typeof manifest.barWidget.defaultSection !== "string"
-      || !["left", "center", "right"].includes(manifest.barWidget.defaultSection)
+      || !supportedBarSections.includes(manifest.barWidget.defaultSection)
     )
   ) {
     checkError(
       "manifest-invalid",
-      `${manifestPath}: "barWidget.defaultSection" must be left, center, or right`,
+      `${manifestPath}: "barWidget.defaultSection" must be left, centerBegin, center, centerEnd, tray, or right`,
     );
   }
   for (const kind of manifest.kinds) {
@@ -1162,7 +1188,13 @@ async function loadSnapshotPreview(source, context) {
 async function stageSnapshotPreview(snapshot, stageDirectory) {
   if (!snapshot) return;
   for (const output of snapshot.outputs) {
-    await writeFile(resolve(stageDirectory, output.fileName), output.buffer);
+    const target = resolve(stageDirectory, output.fileName);
+    try {
+      await unlink(target);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    await writeFile(target, output.buffer);
   }
 }
 
@@ -1200,8 +1232,32 @@ function sourceCatalogPluginIds(source) {
   return Object.keys(source?.plugins || {}).sort();
 }
 
+function indexPreviousCommunityPluginsBySlug(previousPlugins) {
+  const bySlug = new Map();
+  for (const plugin of previousPlugins || []) {
+    if (plugin?.builtIn || plugin?.placeholder || (plugin.sourceType || "community") !== "community") {
+      continue;
+    }
+    try {
+      const key = parseGitHubRepository(plugin.repo).slug.toLowerCase();
+      let list = bySlug.get(key);
+      if (!list) {
+        list = [];
+        bySlug.set(key, list);
+      }
+      list.push(plugin);
+    } catch {
+      // Ignore malformed legacy entries, matching the filter fallback.
+    }
+  }
+  return bySlug;
+}
+
 function previousCatalogSourcePlugins(source, previousPlugins) {
   const repositoryKey = parseGitHubRepository(source.repo).slug.toLowerCase();
+  if (previousPlugins instanceof Map) {
+    return previousPlugins.get(repositoryKey) || [];
+  }
   return (previousPlugins || []).filter((plugin) => {
     if (plugin?.builtIn || plugin?.placeholder || (plugin.sourceType || "community") !== "community") {
       return false;
@@ -1490,6 +1546,100 @@ function suitePlugin(source, context, preview) {
   };
 }
 
+const omarchyCompatMaxQmlFiles = 120;
+const omarchyCompatMaxBytes = 256 * 1024;
+
+export async function inspectPluginOmarchyCompat(context, manifest, manifestPath, {
+  treeIncomplete = false,
+} = {}) {
+  const pluginDirectory = dirname(manifestPath || "manifest.json");
+  const dirPrefix = pluginDirectory === "." ? "" : `${pluginDirectory}/`;
+  const entryPointPaths = new Set(
+    Object.values(manifest?.entryPoints || {})
+      .filter((value) => typeof value === "string")
+      .map((value) => value.replace(/^\.\//, "")),
+  );
+  const candidates = [];
+  const seenRelativePaths = new Set();
+  let oversizedCount = 0;
+
+  for (const entry of context?.tree || []) {
+    if (!isBlob(entry) || typeof entry.path !== "string") continue;
+    if (dirPrefix && !entry.path.startsWith(dirPrefix)) continue;
+    const relativePath = dirPrefix ? entry.path.slice(dirPrefix.length) : entry.path;
+    if (!/\.qml$/i.test(relativePath) || isExcludedCompatQmlPath(relativePath, entryPointPaths)) continue;
+    seenRelativePaths.add(relativePath);
+    if (entry.size && entry.size > omarchyCompatMaxBytes) {
+      oversizedCount += 1;
+      continue;
+    }
+    candidates.push({ fullPath: entry.path, relativePath });
+  }
+
+  for (const entryPoint of entryPointPaths) {
+    if (
+      !/\.qml$/i.test(entryPoint)
+      || entryPoint.startsWith("/")
+      || entryPoint.includes("..")
+      || /[\\:\r\n\0]/.test(entryPoint)
+      || seenRelativePaths.has(entryPoint)
+    ) continue;
+    seenRelativePaths.add(entryPoint);
+    candidates.push({
+      fullPath: `${dirPrefix}${entryPoint}`,
+      relativePath: entryPoint,
+    });
+  }
+
+  if (!candidates.length) return null;
+
+  candidates.sort((left, right) => (
+    Number(entryPointPaths.has(right.relativePath)) - Number(entryPointPaths.has(left.relativePath))
+    || left.relativePath.localeCompare(right.relativePath)
+  ));
+  const selected = candidates.slice(0, omarchyCompatMaxQmlFiles);
+  const omittedCount = Math.max(0, candidates.length - selected.length);
+
+  let unreadCount = 0;
+  const readableFiles = [];
+  const downloads = await Promise.all(selected.map(async (item) => {
+    try {
+      const content = await readSnapshotText(context.repository, item.fullPath, context.commitSha);
+      if (Buffer.byteLength(content, "utf8") > omarchyCompatMaxBytes) {
+        return { kind: "oversized" };
+      }
+      return { kind: "ok", path: item.relativePath, content };
+    } catch {
+      return { kind: "unread" };
+    }
+  }));
+
+  for (const item of downloads) {
+    if (item.kind === "ok") readableFiles.push({ path: item.path, content: item.content });
+    else if (item.kind === "oversized") oversizedCount += 1;
+    else unreadCount += 1;
+  }
+
+  const checks = checkQmlCompatibility(readableFiles, manifest);
+  const issues = [...new Set(
+    checks.filter((check) => check.severity === "error").map((check) => check.id),
+  )].sort();
+
+  if (issues.length > 0) {
+    return { status: "needs-fixes", issues };
+  }
+  if (
+    readableFiles.length > 0
+    && unreadCount === 0
+    && omittedCount === 0
+    && oversizedCount === 0
+    && !treeIncomplete
+  ) {
+    return { status: "ready" };
+  }
+  return null;
+}
+
 export async function discoveredPlugins(source, context, preview) {
   const manifestPaths = context.tree
     .filter((entry) => isBlob(entry) && /^(?:[^/]+\/)?manifest\.json$/i.test(entry.path))
@@ -1531,6 +1681,7 @@ export async function discoveredPlugins(source, context, preview) {
       overrides.addedAt || source.addedAt,
       `${context.repository.slug}/${manifest.id}`,
     );
+    const omarchyCompat = await inspectPluginOmarchyCompat(context, manifest, manifestPath);
     plugins.push({
       id: manifest.id,
       name: manifest.name,
@@ -1553,6 +1704,7 @@ export async function discoveredPlugins(source, context, preview) {
       license: manifest.license || "See repository",
       ...repositoryMetadata(context.metadata),
       ...(context.repositoryRelease ? { repositoryRelease: context.repositoryRelease } : {}),
+      ...(omarchyCompat ? { omarchyCompat } : {}),
       accent: accentFor(manifest.id),
       initials: initials(manifest.name),
       kind: kindFor(kinds),
@@ -1576,7 +1728,9 @@ export async function discoveredPlugins(source, context, preview) {
 }
 
 export function failedSourcePlugins(source, previousPlugins, context, checkedAt, error) {
-  const previous = previousPlugins.filter((plugin) => plugin.repo === source.repo);
+  const previous = previousPlugins instanceof Map
+    ? (previousPlugins.get(source.repo) || [])
+    : previousPlugins.filter((plugin) => plugin.repo === source.repo);
   if (!previous.length) throw error;
   const code = catalogErrorCode(error);
   const unreachable = code === "repository-unreachable";
@@ -1734,12 +1888,14 @@ async function inspectPluginManifests(context, { submission = false } = {}) {
     validateManifestFiles(manifest, manifestPath, context, { community: true });
     if (ids.has(manifest.id)) checkError("manifest-invalid", "Duplicate plugin id");
     ids.add(manifest.id);
+    const omarchyCompat = await inspectPluginOmarchyCompat(context, manifest, manifestPath);
     manifests.push({
       path: manifestPath,
       id: manifest.id,
       name: manifest.name,
       version: manifest.version,
       entryPoints: Object.values(manifest.entryPoints),
+      ...(omarchyCompat ? { omarchyCompat } : {}),
     });
   }
   if (!manifests.length) checkError("manifest-invalid", "No valid plugin manifests found");
@@ -1788,14 +1944,41 @@ export async function inspectListedPluginSource(source) {
 
 async function seedPreviewStage(stageDirectory, sourceDirectory = previewDirectory) {
   await mkdir(stageDirectory, { recursive: true });
+  let entries;
   try {
-    for (const entry of await readdir(sourceDirectory, { withFileTypes: true })) {
-      if (entry.isFile()) {
-        await copyFile(resolve(sourceDirectory, entry.name), resolve(stageDirectory, entry.name));
-      }
-    }
+    entries = (await readdir(sourceDirectory, { withFileTypes: true }))
+      .filter((entry) => entry.isFile());
   } catch (error) {
-    if (error.code !== "ENOENT") throw error;
+    if (error.code === "ENOENT") return;
+    throw error;
+  }
+  const chunkSize = 32;
+  let useCopyFallback = false;
+  for (let offset = 0; offset < entries.length; offset += chunkSize) {
+    const chunk = entries.slice(offset, offset + chunkSize);
+    await Promise.all(chunk.map(async (entry) => {
+      const sourcePath = resolve(sourceDirectory, entry.name);
+      const targetPath = resolve(stageDirectory, entry.name);
+      if (useCopyFallback) {
+        await copyFile(sourcePath, targetPath);
+        return;
+      }
+      try {
+        await link(sourcePath, targetPath);
+      } catch (error) {
+        if (
+          error.code === "EXDEV"
+          || error.code === "EPERM"
+          || error.code === "ENOTSUP"
+          || error.code === "EMLINK"
+        ) {
+          useCopyFallback = true;
+          await copyFile(sourcePath, targetPath);
+          return;
+        }
+        throw error;
+      }
+    }));
   }
 }
 
@@ -1876,7 +2059,16 @@ export function catalogSourcePlan(
     ]));
     const refreshSources = selectedMigrations.map((migration) => {
       const source = sourceByRepository.get(migration.toRepository.toLowerCase());
-      if (!source) throw new Error("Repository migration source is missing");
+      const identity = parseRepositoryIdentity(source?.repositoryIdentity);
+      if (
+        !source
+        || !identity
+        || identity.nodeId !== migration.nodeId
+        || identity.databaseId !== migration.databaseId
+        || JSON.stringify(sourceRepositoryPluginIds(source)) !== JSON.stringify(migration.pluginIds)
+      ) {
+        throw new Error("Repository migration source is missing");
+      }
       return source;
     });
     return {
@@ -1921,9 +2113,10 @@ function repeatedRepositoryMigrationSources(migrations) {
   const priorTargets = new Set();
   const repeatedSources = new Set();
   for (const migration of migrations) {
-    const from = migration.fromRepository.toLowerCase();
-    if (priorTargets.has(from)) repeatedSources.add(from);
-    priorTargets.add(migration.toRepository.toLowerCase());
+    const pluginIdsKey = JSON.stringify(migration.pluginIds);
+    const fromKey = `${migration.fromRepository.toLowerCase()}::${pluginIdsKey}`;
+    if (priorTargets.has(fromKey)) repeatedSources.add(fromKey);
+    priorTargets.add(`${migration.toRepository.toLowerCase()}::${pluginIdsKey}`);
   }
   return repeatedSources;
 }
@@ -1958,7 +2151,7 @@ export function assertRepositoryMigrationPreviousState(sourcePlan, previous) {
     const warning = `${oldRepository}: repository-unreachable`;
     const warningCount = warnings.filter((value) => value === warning).length;
     const repeatedIdentityTransfer = sourcePlan.repeatedMigrationSources.has(
-      migration.fromRepository.toLowerCase(),
+      `${migration.fromRepository.toLowerCase()}::${JSON.stringify(migration.pluginIds)}`,
     );
     if (warningCount !== 1 && !(repeatedIdentityTransfer && warningCount === 0)) {
       throw new Error("Repository migration warning state is ambiguous");
@@ -2086,6 +2279,29 @@ async function buildCatalogInternal(options = {}) {
   const migrationPreviousState = assertRepositoryMigrationPreviousState(sourcePlan, previous);
   const previousPlugins = previous.plugins || [];
   const previousById = new Map(previousPlugins.map((plugin) => [plugin.id, plugin]));
+  const previousByRepoUrl = new Map();
+  const previousCommunityByRepoUrl = new Map();
+  for (const plugin of previousPlugins) {
+    let repoBucket = previousByRepoUrl.get(plugin.repo);
+    if (!repoBucket) {
+      repoBucket = [];
+      previousByRepoUrl.set(plugin.repo, repoBucket);
+    }
+    repoBucket.push(plugin);
+    if (!plugin.builtIn && !plugin.placeholder) {
+      let communityBucket = previousCommunityByRepoUrl.get(plugin.repo);
+      if (!communityBucket) {
+        communityBucket = [];
+        previousCommunityByRepoUrl.set(plugin.repo, communityBucket);
+      }
+      communityBucket.push(plugin);
+    }
+  }
+  const previousCommunityBySlug = indexPreviousCommunityPluginsBySlug(previousPlugins);
+  const rawGraphqlConcurrency = options.graphqlConcurrency ?? process.env.MARKETPLACE_GRAPHQL_CONCURRENCY;
+  const graphqlConcurrency = rawGraphqlConcurrency === undefined || rawGraphqlConcurrency === ""
+    ? undefined
+    : Number(rawGraphqlConcurrency);
   const plugins = [];
   const migrationWarnings = new Set(sourcePlan.migrations.map((migration) => (
     `${repositoryUrlFromSlug(migration.fromRepository)}: repository-unreachable`
@@ -2107,6 +2323,7 @@ async function buildCatalogInternal(options = {}) {
     fullRefreshIdentities = await resolveFullRefreshIdentities(identitySources, {
       isolateRenamedRepositories: true,
       ...(options.graphqlBatchSize ? { batchSize: options.graphqlBatchSize } : {}),
+      ...(graphqlConcurrency !== undefined ? { concurrency: graphqlConcurrency } : {}),
       ...(options.graphqlBudgetReserve !== undefined
         ? { budgetReserve: options.graphqlBudgetReserve }
         : {}),
@@ -2123,7 +2340,7 @@ async function buildCatalogInternal(options = {}) {
         );
       }
       if (!identity.context) continue;
-      const previousState = fullRefreshPreviousState(source, identity.context, previousPlugins);
+      const previousState = fullRefreshPreviousState(source, identity.context, previousCommunityBySlug);
       if (previousState === "outdated") policyRevalidationSources.push(source);
       else if (previousState !== "current") requiredCommunityTrees += 1;
     }
@@ -2144,7 +2361,7 @@ async function buildCatalogInternal(options = {}) {
       options.restBudgetReserve === undefined ? {} : { reserve: options.restBudgetReserve },
     );
     deferredPolicyRevalidations = new Set(policyRevalidationSources
-      .map((source) => ({ source, validatedAt: oldestFullRefreshValidation(source, previousPlugins) }))
+      .map((source) => ({ source, validatedAt: oldestFullRefreshValidation(source, previousCommunityBySlug) }))
       .sort((left, right) => (
         left.validatedAt - right.validatedAt || left.source.repo.localeCompare(right.source.repo)
       ))
@@ -2153,6 +2370,7 @@ async function buildCatalogInternal(options = {}) {
   } else if (sourcePlan.migration) {
     migrationIdentities = await resolveFullRefreshIdentities(sourcePlan.refreshSources, {
       ...(options.graphqlBatchSize ? { batchSize: options.graphqlBatchSize } : {}),
+      ...(graphqlConcurrency !== undefined ? { concurrency: graphqlConcurrency } : {}),
       ...(options.graphqlBudgetReserve !== undefined
         ? { budgetReserve: options.graphqlBudgetReserve }
         : {}),
@@ -2187,11 +2405,7 @@ async function buildCatalogInternal(options = {}) {
         && !sourcePlan.migration
         && refreshSourceRepositories.has(source.repo);
       if (sourcePlan.incremental && !pinThisSource && !migrateThisSource) {
-        const preserved = previousPlugins.filter((plugin) => (
-          !plugin.builtIn
-          && !plugin.placeholder
-          && plugin.repo === source.repo
-        ));
+        const preserved = previousCommunityByRepoUrl.get(source.repo) || [];
         if (!preserved.length) {
           throw new Error(`${source.repo}: incremental build has no previous catalog state`);
         }
@@ -2222,7 +2436,7 @@ async function buildCatalogInternal(options = {}) {
           const reused = reusableFullRefreshPlugins(
             source,
             identity.context,
-            previousPlugins,
+            previousCommunityBySlug,
             checkedAt,
           );
           if (reused) {
@@ -2233,7 +2447,7 @@ async function buildCatalogInternal(options = {}) {
             const deferred = deferredFullRefreshPlugins(
               source,
               identity.context,
-              previousPlugins,
+              previousCommunityBySlug,
               checkedAt,
             );
             if (deferred) {
@@ -2290,7 +2504,7 @@ async function buildCatalogInternal(options = {}) {
         assertRecoverableCatalogError(error);
         let preserved;
         try {
-          preserved = failedSourcePlugins(source, previousPlugins, context, checkedAt, error);
+          preserved = failedSourcePlugins(source, previousByRepoUrl, context, checkedAt, error);
         } catch (recoveryError) {
           console.error(catalogRefreshFailureMessage(source.repo, recoveryError, { fatal: true }));
           throw recoveryError;
@@ -2403,6 +2617,229 @@ async function buildCatalogInternal(options = {}) {
   }
 }
 
+function flattenGraphqlTree(treeNode, prefix = "") {
+  const entries = [];
+  let incomplete = false;
+  for (const child of treeNode?.entries || []) {
+    if (!child || typeof child.name !== "string") continue;
+    const path = prefix ? `${prefix}/${child.name}` : child.name;
+    if (child.type === "blob") {
+      entries.push({
+        path,
+        type: "blob",
+        mode: child.mode === 0o120000 ? "120000" : "100644",
+        size: Number(child.object?.byteSize) || 0,
+      });
+    } else if (child.type === "tree") {
+      if (nonRuntimeCompatDirPattern.test(`${path}/`)) continue;
+      if (Array.isArray(child.object?.entries)) {
+        const nested = flattenGraphqlTree(child.object, path);
+        entries.push(...nested.entries);
+        if (nested.incomplete) incomplete = true;
+      } else {
+        incomplete = true;
+      }
+    }
+  }
+  return { entries, incomplete };
+}
+
+async function fetchBackfillTreesGraphql(targets) {
+  const treeMap = new Map();
+  if (!targets.length) return treeMap;
+  if (!process.env.GITHUB_TOKEN) {
+    throw new CatalogBuildError(
+      "github-api-forbidden",
+      "GITHUB_TOKEN is required to run --backfill-compat",
+    );
+  }
+  const twoLevelFields = `
+    ... on Tree {
+      entries {
+        name
+        type
+        mode
+        object {
+          ... on Tree {
+            entries {
+              name
+              type
+              mode
+            }
+          }
+        }
+      }
+    }
+  `;
+  const fetchBatch = async (batch, fields) => {
+    const aliases = batch.map((target, index) => (
+      `r${index}: repository(owner: ${JSON.stringify(target.repository.owner)}, name: ${JSON.stringify(target.repository.repository)}) { object(expression: ${JSON.stringify(`${target.commitSha}:`)}) { ${fields} } }`
+    ));
+    try {
+      const response = await githubGraphql(`query { rateLimit { cost limit remaining resetAt } ${aliases.join("\n")} }`);
+      const data = response?.data || {};
+      batch.forEach((target, index) => {
+        const node = data[`r${index}`]?.object;
+        if (node && Array.isArray(node.entries)) {
+          treeMap.set(target.key, flattenGraphqlTree(node));
+        }
+      });
+    } catch (error) {
+      if (batch.length > 1) {
+        const mid = Math.ceil(batch.length / 2);
+        await fetchBatch(batch.slice(0, mid), fields);
+        await fetchBatch(batch.slice(mid), fields);
+      } else {
+        console.error(`Backfill GraphQL target failed [${catalogErrorCode(error, "internal-error")}].`);
+      }
+    }
+  };
+  const batchSize = 20;
+  const batches = [];
+  for (let index = 0; index < targets.length; index += batchSize) {
+    batches.push(targets.slice(index, index + batchSize));
+  }
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(4, batches.length) }, async () => {
+    while (cursor < batches.length) {
+      const batch = batches[cursor];
+      cursor += 1;
+      await fetchBatch(batch, twoLevelFields);
+    }
+  });
+  await Promise.all(workers);
+
+  // Resolve any missing or deeper trees via GitHub's recursive git tree REST endpoint so
+  // nested subdirectories or GraphQL failures do not cause plugins to be silently skipped.
+  const unresolvedTargets = targets.filter((target) => (
+    !treeMap.has(target.key) || treeMap.get(target.key)?.incomplete
+  ));
+  if (unresolvedTargets.length) {
+    let restCursor = 0;
+    const restWorkers = Array.from({ length: Math.min(12, unresolvedTargets.length) }, async () => {
+      while (restCursor < unresolvedTargets.length) {
+        const target = unresolvedTargets[restCursor];
+        restCursor += 1;
+        try {
+          const response = await githubApi(
+            `/repos/${target.repository.owner}/${target.repository.repository}/git/trees/${target.commitSha}?recursive=1`,
+          );
+          if (Array.isArray(response?.tree)) {
+            treeMap.set(target.key, {
+              entries: response.tree,
+              incomplete: Boolean(response.truncated),
+            });
+          }
+        } catch {
+          // Keep the partial GraphQL tree if REST lookup fails; fail-open avoids false ready.
+        }
+      }
+    });
+    await Promise.all(restWorkers);
+  }
+  return treeMap;
+}
+
+export async function backfillOmarchyCompat(options = {}) {
+  const activeCatalogPath = options.catalogPath || catalogPath;
+  const checkedAt = options.checkedAt || new Date().toISOString();
+  const concurrency = Math.max(1, Number(options.concurrency) || 24);
+  const previous = JSON.parse(await readFile(activeCatalogPath, "utf8"));
+  const plugins = Array.isArray(previous?.plugins) ? previous.plugins : [];
+
+  const targetByKey = new Map();
+  const eligible = [];
+  for (const plugin of plugins) {
+    if (!plugin || plugin.builtIn || plugin.placeholder || plugin.upstreamCheckStatus === "unreachable") continue;
+    const commitSha = String(plugin.upstreamObservedCommit || plugin.listingValidatedCommit || "").toLowerCase();
+    if (!/^[a-f0-9]{40}$/.test(commitSha)) continue;
+    let repository;
+    try {
+      repository = parseGitHubRepository(plugin.repo);
+    } catch {
+      continue;
+    }
+    const key = `${repository.slug.toLowerCase()}@${commitSha}`;
+    if (!targetByKey.has(key)) {
+      targetByKey.set(key, { key, repository, commitSha });
+    }
+    eligible.push({ plugin, repository, commitSha, key });
+  }
+
+  const trees = options.trees instanceof Map
+    ? options.trees
+    : await fetchBackfillTreesGraphql([...targetByKey.values()]);
+
+  const compatById = new Map();
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(concurrency, eligible.length || 1) }, async () => {
+    while (cursor < eligible.length) {
+      const item = eligible[cursor];
+      cursor += 1;
+      const treeInfo = trees.get(item.key);
+      if (!treeInfo) continue;
+      const manifestPath = item.plugin.manifestPath || "manifest.json";
+      let manifest;
+      try {
+        manifest = JSON.parse(await readSnapshotText(item.repository, manifestPath, item.commitSha));
+      } catch {
+        continue;
+      }
+      if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) continue;
+      const result = await inspectPluginOmarchyCompat(
+        { repository: item.repository, commitSha: item.commitSha, tree: treeInfo.entries },
+        manifest,
+        manifestPath,
+        { treeIncomplete: treeInfo.incomplete },
+      );
+      if (result) compatById.set(item.plugin.id, result);
+    }
+  });
+  await Promise.all(workers);
+
+  let readyCount = 0;
+  let needsFixesCount = 0;
+  let unchangedCount = 0;
+  const nextPlugins = plugins.map((plugin) => {
+    if (!compatById.has(plugin.id)) {
+      unchangedCount += 1;
+      return plugin;
+    }
+    const omarchyCompat = compatById.get(plugin.id);
+    if (omarchyCompat.status === "ready") readyCount += 1;
+    else if (omarchyCompat.status === "needs-fixes") needsFixesCount += 1;
+    return { ...plugin, omarchyCompat };
+  });
+
+  const changed = JSON.stringify(nextPlugins) !== JSON.stringify(plugins);
+  if (changed) {
+    const next = {
+      ...previous,
+      generatedAt: checkedAt,
+      plugins: nextPlugins,
+    };
+    const serialized = `${JSON.stringify(next, null, 2)}\n`;
+    const tempPath = `${activeCatalogPath}.tmp-${process.pid}`;
+    try {
+      await writeFile(tempPath, serialized, { flag: "wx" });
+      await rename(tempPath, activeCatalogPath);
+    } catch (error) {
+      await rm(tempPath, { force: true });
+      throw error;
+    }
+  }
+  const summary = {
+    changed,
+    eligible: eligible.length,
+    treesResolved: trees.size,
+    ready: readyCount,
+    needsFixes: needsFixesCount,
+    omitted: unchangedCount,
+  };
+  console.log(`Omarchy 4.5 / 4.6+ compatibility backfill: ${JSON.stringify(summary)}`);
+  return summary;
+}
+
 export async function buildCatalog(options = {}) {
   resetCatalogApiUsage();
   try {
@@ -2414,7 +2851,10 @@ export async function buildCatalog(options = {}) {
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
 if (isMain) {
-  buildCatalog().catch((error) => {
+  const runner = process.argv.includes("--backfill-compat")
+    ? backfillOmarchyCompat()
+    : buildCatalog();
+  runner.catch((error) => {
     console.error(`Catalog build failed [${catalogErrorCode(error, "internal-error")}].`);
     if (error instanceof CatalogBuildError) console.error(error.publicMessage);
     process.exitCode = 1;

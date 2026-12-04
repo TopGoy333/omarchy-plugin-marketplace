@@ -5,8 +5,8 @@ import {
   siteThemes,
   themeById,
   themePreviewPath,
-} from "./themes.js?v=20260920-05";
-import { repositoryPublisher } from "./search.js?v=20261105-05";
+} from "./themes.js?v=20261201-02";
+import { repositoryPublisher } from "./search.js?v=20261202-02";
 
 const accentColors = {
   lime: "#b7ef51",
@@ -62,6 +62,7 @@ export function legibleColor(color, surface, minimum = 3) {
 
 const taxonomyTagNames = Object.freeze({
   ai: "AI",
+  finance: "Finance",
   games: "Games",
   launcher: "Launcher",
   media: "Media",
@@ -109,12 +110,24 @@ export function formatEngagementCount(value = 0) {
   return `${(count / 1_000_000).toFixed(1).replace(/\.0$/, "")}m`;
 }
 
+const textCollator = new Intl.Collator();
+const parsedTimestampCache = new Map();
+
+function cachedTimestamp(value) {
+  if (!value) return Number.NaN;
+  const cached = parsedTimestampCache.get(value);
+  if (cached !== undefined) return cached;
+  const parsed = Date.parse(value);
+  if (parsedTimestampCache.size < 20000) parsedTimestampCache.set(value, parsed);
+  return parsed;
+}
+
 export function comparePluginEngagement(first, second, stats = {}, metric = "views") {
   const key = ["views", "copies", "hearts"].includes(metric) ? metric : "views";
   const value = (plugin) => engagementCount(stats?.[plugin?.id]?.[key]);
   return value(second) - value(first)
-    || String(first?.name || "").localeCompare(String(second?.name || ""))
-    || String(first?.id || "").localeCompare(String(second?.id || ""));
+    || textCollator.compare(String(first?.name || ""), String(second?.name || ""))
+    || textCollator.compare(String(first?.id || ""), String(second?.id || ""));
 }
 
 export const installRateMinimumViews = 20;
@@ -140,8 +153,8 @@ export function installRateScore(plugin, stats = {}) {
 export function comparePluginInstallRate(first, second, stats = {}) {
   return installRateScore(second, stats?.[second?.id]) - installRateScore(first, stats?.[first?.id])
     || engagementCount(stats?.[second?.id]?.views) - engagementCount(stats?.[first?.id]?.views)
-    || String(first?.name || "").localeCompare(String(second?.name || ""))
-    || String(first?.id || "").localeCompare(String(second?.id || ""));
+    || textCollator.compare(String(first?.name || ""), String(second?.name || ""))
+    || textCollator.compare(String(first?.id || ""), String(second?.id || ""));
 }
 
 // Median install rate (copies per detail view, capped at 1) of all rated community plugins, as a fraction; null when none is rated.
@@ -354,8 +367,8 @@ export function updateEngagementSummary(root, pluginId, stats = {}) {
 }
 
 export function listingTime(plugin) {
-  if (plugin?.listedAt) return Date.parse(plugin.listedAt);
-  if (plugin?.addedAt) return Date.parse(`${plugin.addedAt}T00:00:00Z`);
+  if (plugin?.listedAt) return cachedTimestamp(plugin.listedAt);
+  if (plugin?.addedAt) return cachedTimestamp(`${plugin.addedAt}T00:00:00Z`);
   return Number.NaN;
 }
 
@@ -393,19 +406,19 @@ export function recentListings(plugins, now = Date.now(), windowHours = 24) {
       const age = now - listingTime(plugin);
       return age >= 0 && age < windowHours * hourMs;
     })
-    .sort((a, b) => listingTime(b) - listingTime(a) || String(a.name).localeCompare(String(b.name)));
+    .sort((a, b) => listingTime(b) - listingTime(a) || textCollator.compare(String(a.name || ""), String(b.name || "")));
 }
 
 export function versionUpdateTime(plugin) {
-  const detectedAt = Date.parse(plugin?.versionUpdatedAt);
-  const pushedAt = Date.parse(plugin?.repositoryUpdatedAt);
+  const detectedAt = cachedTimestamp(plugin?.versionUpdatedAt);
+  const pushedAt = cachedTimestamp(plugin?.repositoryUpdatedAt);
   return Number.isFinite(pushedAt) ? Math.min(detectedAt, pushedAt) : detectedAt;
 }
 
 export function compareRecentlyUpdated(a, b) {
   return (versionUpdateTime(b) || 0) - (versionUpdateTime(a) || 0)
-    || (Date.parse(b.repositoryUpdatedAt) || 0) - (Date.parse(a.repositoryUpdatedAt) || 0)
-    || a.name.localeCompare(b.name);
+    || (cachedTimestamp(b?.repositoryUpdatedAt) || 0) - (cachedTimestamp(a?.repositoryUpdatedAt) || 0)
+    || textCollator.compare(String(a?.name || ""), String(b?.name || ""));
 }
 
 export function recentUpdates(plugins, now) {
@@ -485,6 +498,75 @@ export function matchesVerificationStatus(plugin, status) {
   return !plugin?.builtIn
     && plugin?.repositoryLayout !== "suite"
     && plugin?.verificationStatus === status;
+}
+
+const omarchyCompatIssueLabels = Object.freeze({
+  "qt612-unqualified-color": "Qt 6.12 unqualified Color.*",
+  "legacy-bg-fg-color-key": "removed Color.bg / Color.fg",
+  "third-party-service-restricted": "restricted serviceFor() lookup",
+  "third-party-registry-restricted": "restricted pluginRegistry internal",
+  "second-quickshell-process": "spawns second Quickshell",
+});
+
+export function pluginOmarchyCompatState(plugin) {
+  if (!plugin || plugin.builtIn || plugin.placeholder) return null;
+  const compat = plugin.omarchyCompat;
+  if (!compat || typeof compat !== "object") return null;
+  if (compat.status === "ready") {
+    return {
+      status: "ready",
+      label: "Compatible",
+      detailLabel: "Compatible",
+      tone: "is-passed",
+      issues: [],
+      issueSummaries: [],
+      explanation: "Static QML check passed for current Omarchy. Not a runtime test or security audit.",
+    };
+  }
+  if (compat.status === "needs-fixes") {
+    const issueIds = Array.isArray(compat.issues)
+      ? compat.issues.filter((id) => typeof id === "string" && id.trim())
+      : [];
+    const issueSummaries = issueIds.map((id) => omarchyCompatIssueLabels[id] || id);
+    return {
+      status: "needs-fixes",
+      label: "Needs update",
+      detailLabel: "Needs update",
+      tone: "is-caution",
+      issues: issueIds,
+      issueSummaries,
+      explanation: issueSummaries.length
+        ? `Static check: ${issueSummaries.join("; ")}. Not a runtime test or security audit.`
+        : "Static QML compatibility issues found for current Omarchy. Not a runtime test or security audit.",
+    };
+  }
+  return null;
+}
+
+export function matchesOmarchyCompat(plugin, filter) {
+  if (filter !== "ready") return true;
+  if (plugin?.builtIn) return true;
+  return plugin?.omarchyCompat?.status === "ready";
+}
+
+export function compatCheckerUrl(plugin) {
+  let safeRepo = "";
+  try {
+    const parsed = new URL(String(plugin?.repo || ""));
+    const host = parsed.hostname.toLowerCase();
+    if (parsed.protocol === "https:" && (host === "github.com" || host === "www.github.com")) {
+      safeRepo = parsed.toString();
+    }
+  } catch {
+    return "";
+  }
+  if (!safeRepo) return "";
+  const params = new URLSearchParams({ repo: safeRepo });
+  const manifestPath = String(plugin?.manifestPath || "").trim().replace(/^\.\//, "");
+  if (manifestPath && manifestPath !== "manifest.json" && /^[A-Za-z0-9._-]+\/manifest\.json$/i.test(manifestPath) && !manifestPath.includes("..")) {
+    params.set("manifest", manifestPath);
+  }
+  return `publish.html?${params.toString()}#check-plugin`;
 }
 
 export function pluginVerificationState(plugin) {
@@ -587,33 +669,57 @@ export const engagementRankMetrics = Object.freeze(["hearts", "copies", "views",
 
 export function engagementRanks(plugins, stats = {}) {
   const starsById = new Map(plugins.map((plugin) => [plugin.id, Number(plugin.stars) || 0]));
-  const count = (id, metric) => (metric === "stars" ? starsById.get(id) || 0 : Number(stats[id]?.[metric]) || 0);
   const ids = plugins.map((plugin) => plugin.id);
-  const ranked = ids.filter((id) => engagementRankMetrics.some((metric) => count(id, metric) > 0));
+  const metricValues = {
+    hearts: new Map(),
+    copies: new Map(),
+    views: new Map(),
+    stars: starsById,
+  };
+  const ranked = [];
+  for (const id of ids) {
+    const entry = stats[id];
+    const hearts = Number(entry?.hearts) || 0;
+    const copies = Number(entry?.copies) || 0;
+    const views = Number(entry?.views) || 0;
+    const stars = starsById.get(id) || 0;
+    metricValues.hearts.set(id, hearts);
+    metricValues.copies.set(id, copies);
+    metricValues.views.set(id, views);
+    if (hearts > 0 || copies > 0 || views > 0 || stars > 0) ranked.push(id);
+  }
   const ranks = new Map(ids.map((id) => [id, {
     total: ranked.length, hearts: null, copies: null, views: null, stars: null, overall: null,
   }]));
+  const compareIds = (a, b) => textCollator.compare(a, b);
   engagementRankMetrics.forEach((metric) => {
-    const ordered = [...ranked].sort((a, b) => count(b, metric) - count(a, metric) || a.localeCompare(b));
+    const values = metricValues[metric];
+    const ordered = [...ranked].sort((a, b) => (values.get(b) || 0) - (values.get(a) || 0) || compareIds(a, b));
     let rank = 0;
     let previous = null;
-    ordered.forEach((id, index) => {
-      const value = count(id, metric);
+    for (let index = 0; index < ordered.length; index += 1) {
+      const id = ordered[index];
+      const value = values.get(id) || 0;
       if (value !== previous) rank = index + 1;
       previous = value;
       ranks.get(id)[metric] = rank;
-    });
+    }
   });
-  const score = (id) => engagementRankMetrics.reduce((sum, metric) => sum + ranks.get(id)[metric], 0);
-  const overall = [...ranked].sort((a, b) => score(a) - score(b) || a.localeCompare(b));
+  const scoreById = new Map();
+  for (const id of ranked) {
+    const r = ranks.get(id);
+    scoreById.set(id, r.hearts + r.copies + r.views + r.stars);
+  }
+  const overall = [...ranked].sort((a, b) => scoreById.get(a) - scoreById.get(b) || compareIds(a, b));
   let rank = 0;
   let previous = null;
-  overall.forEach((id, index) => {
-    const value = score(id);
+  for (let index = 0; index < overall.length; index += 1) {
+    const id = overall[index];
+    const value = scoreById.get(id);
     if (value !== previous) rank = index + 1;
     previous = value;
     ranks.get(id).overall = rank;
-  });
+  }
   return ranks;
 }
 
@@ -655,14 +761,15 @@ export function paginationState(totalItems, requestedPage = 1, pageSize = 9) {
   };
 }
 
-export function catalogViewControls(totalItems, showAll, pageSize = 9) {
+export function catalogViewControls(totalItems, showAll, pageSize = 100, { inCatalog = true } = {}) {
   const total = Math.max(0, Math.trunc(Number(totalItems)) || 0);
   const size = Math.max(1, Math.trunc(Number(pageSize)) || 1);
+  const dockVisible = Boolean(showAll) || (Boolean(inCatalog) && total > 0);
   return {
     paginationHidden: Boolean(showAll) || total <= size,
     browseAllHidden: Boolean(showAll) || total <= size,
-    dockHidden: !showAll,
-    reserveDockSpace: Boolean(showAll),
+    dockHidden: !dockVisible,
+    reserveDockSpace: dockVisible,
   };
 }
 
@@ -802,7 +909,7 @@ export function escapeHtml(value = "") {
 export function setupThemeToggle() {
   const toggle = document.querySelector(".theme-toggle");
   if (!toggle) return;
-  const header = toggle.closest(".market-header") || document.body;
+  const header = toggle.closest(".market-header, .doc-topbar") || document.body;
   const label = toggle.querySelector(".theme-toggle-label");
   const compact = () => window.matchMedia("(max-width: 760px)").matches;
 
@@ -821,7 +928,8 @@ export function setupThemeToggle() {
       </button>`).join("")}
     </div>
     <p class="theme-picker-label" role="status" aria-live="polite" aria-atomic="true"><b></b><span class="theme-picker-help">←→ browse · enter apply · esc cancel</span></p>`;
-  header.after(picker);
+  if (header === document.body) document.body.append(picker);
+  else header.after(picker);
   const strip = picker.querySelector(".theme-picker-strip");
   const options = [...picker.querySelectorAll("[data-theme-value]")];
   const status = picker.querySelector(".theme-picker-label b");
@@ -845,7 +953,8 @@ export function setupThemeToggle() {
     picker.querySelectorAll("img[data-src]").forEach((img) => { img.src = img.dataset.src; });
   };
   const layout = () => {
-    picker.style.top = `${Math.round(header.getBoundingClientRect().bottom)}px`;
+    const top = header === document.body ? 0 : Math.max(0, Math.round(header.getBoundingClientRect().bottom));
+    picker.style.top = `${top}px`;
     if (compact()) {
       strip.style.removeProperty("height");
       options.forEach((option) => {
@@ -1077,4 +1186,25 @@ export function starIcon() {
 
 export function clockIcon() {
   return '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3 2"/></svg>';
+}
+
+export function xMarkIcon(className = "x-share-icon") {
+  return `<svg class="${escapeHtml(className)}" viewBox="0 0 24 24" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>`;
+}
+
+export function pluginShareIntentUrl(plugin) {
+  const id = String(plugin?.id || "").trim();
+  const url = id
+    ? `https://plugins.omarchy.org/plugin.html?id=${encodeURIComponent(id)}`
+    : "https://plugins.omarchy.org/";
+  const name = String(plugin?.name || id || "this Omarchy plugin").trim();
+  const rawAuthor = String(plugin?.author || "").replace(/^@+/, "").trim();
+  const by = rawAuthor && !plugin?.builtIn ? ` by ${rawAuthor}` : "";
+  const summary = String(plugin?.description || "").replace(/\s+/g, " ").trim();
+  const shortSummary = summary.length > 110 ? `${summary.slice(0, 107).trimEnd()}…` : summary;
+  const text = shortSummary
+    ? `${name}${by} — ${shortSummary} #Omarchy`
+    : `Check out ${name}${by} on Omarchy Plugins #Omarchy`;
+  const params = new URLSearchParams({ text, url });
+  return `https://x.com/intent/post?${params.toString()}`;
 }

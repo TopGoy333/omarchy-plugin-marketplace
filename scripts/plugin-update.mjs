@@ -408,12 +408,40 @@ function safeInline(value) {
 
 export function buildPluginUpdateValidationReport(result) {
   const pluginIds = result.pluginIds.map((id) => `\`${safeInline(id)}\``).join(", ");
-  return `<!-- marketplace-update-validation -->
+  const manifests = Array.isArray(result.manifests) ? result.manifests : [];
+  const hasCompatFixes = manifests.some((manifest) => manifest?.omarchyCompat?.status === "needs-fixes");
+  const compatIssues = [...new Set(
+    manifests
+      .filter((manifest) => manifest?.omarchyCompat?.status === "needs-fixes")
+      .flatMap((manifest) => manifest.omarchyCompat.issues || []),
+  )].sort();
+  const repoUrl = typeof result?.request?.repoUrl === "string" ? result.request.repoUrl : "";
+  const flaggedManifests = manifests.filter((manifest) => manifest?.omarchyCompat?.status === "needs-fixes");
+  const singleManifestPath = flaggedManifests.length === 1 && typeof flaggedManifests[0]?.path === "string"
+    ? flaggedManifests[0].path.trim().replace(/^\.\//, "")
+    : "";
+  const manifestParam = singleManifestPath && singleManifestPath !== "manifest.json" && /^[A-Za-z0-9._-]+\/manifest\.json$/i.test(singleManifestPath)
+    ? `&manifest=${encodeURIComponent(singleManifestPath)}`
+    : "";
+  const checkerUrl = repoUrl.startsWith("https://github.com/")
+    ? `https://plugins.omarchy.org/publish.html?repo=${encodeURIComponent(repoUrl)}${manifestParam}#check-plugin`
+    : "https://plugins.omarchy.org/publish.html#check-plugin";
+  const compatNoticeLine = hasCompatFixes
+    ? `\n⚠️ Omarchy QML compatibility (informational, non-blocking): static check reported ${compatIssues.map((id) => `\`${safeInline(id)}\``).join(", ") || "compatibility issues"} — inspect and generate an AI fix prompt at ${checkerUrl}`
+    : "";
+  const rawCommit = String(result?.request?.commitSha || "");
+  const fullCommit = fullCommitPattern.test(rawCommit)
+    ? rawCommit.toLowerCase()
+    : "";
+  const commitMarkerLine = fullCommit
+    ? `\n<!-- marketplace-update-validation-commit:${fullCommit} -->`
+    : "";
+  return `<!-- marketplace-update-validation -->${commitMarkerLine}
 ## Plugin update validation
 
 ✅ Existing plugin source confirmed: [${safeInline(result.request.repository)}](${result.request.repoUrl})
 ✅ Exact configured plugin set confirmed: ${pluginIds}
-✅ Quattro compatibility passed at update commit \`${safeInline(result.request.commitSha.slice(0, 7))}…\`
+✅ Quattro compatibility passed at update commit \`${safeInline((fullCommit || rawCommit).slice(0, 7))}…\`${compatNoticeLine}
 
 **Ready for verified update review.** The automated security baseline must complete before a maintainer applies \`approved-and-verified\`. The current marketplace snapshot remains unchanged until publication succeeds.
 `;
